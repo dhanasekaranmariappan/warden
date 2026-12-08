@@ -1,0 +1,402 @@
+# Warden: Architecture
+
+> Working name. Warden is a vendor-neutral control layer for enterprise AI agents.
+> **The model proposes. Policy decides. People own the rules.**
+
+This document is the source of truth for what we build. Read it fully before you write code. If something here is unclear or wrong, update this file in the same change as the code.
+
+---
+
+## 1. Goals and non-goals
+
+### Goals (MVP)
+1. **Registry and ownership.** No agent runs unless it is registered with a named owner, a purpose, a risk level and an allow-list of tools.
+2. **Deterministic enforcement.** Every tool call an agent wants to make is evaluated **outside the agent's code** by a policy engine (OPA). The result is `allow`, `deny` or `require_approval`. The LLM never makes the final decision.
+3. **Human approval.** Risky actions wait for an authorised human. The approver is a different person from the requester.
+4. **Evidence.** Every request, model call, decision, approval and tool execution is recorded in a **tamper-evident, signed, append-only audit log**. Any action can be reconstructed later.
+5. **Fast stop.** One call suspends an agent everywhere: it can make no further tool calls, and its tokens and secrets are revoked.
+6. **Delegation chains.** When agent A calls agent B on behalf of a user, the full chain is recorded and policy sees it.
+7. **Portable.** Runs on one laptop (Docker Compose, Ubuntu, 16 GB RAM, RTX 4050 6 GB) using only open standards: OIDC, OPA/Rego, OpenTelemetry, OCI containers. The same design moves to Kubernetes later.
+
+### Non-goals (MVP)
+- Multi-tenant SaaS hosting, billing, or HA clustering.
+- Training or fine-tuning models.
+- Replacing SIEM, DLP or AI-security suites. Warden **emits** events to them.
+- Production-grade guardrail ML. The MVP uses Presidio plus simple heuristics behind a pluggable interface.
+
+---
+
+## 2. System context
+
+```mermaid
+flowchart LR
+  user([Business user]) -->|OIDC login| console[Console UI]
+  approver([Approver / manager]) --> console
+  admin([Governance admin]) --> console
+  console --> core
+
+  subgraph Warden
+    core[warden-core<br/>Control API + Action Gateway]
+    runtime[agent-runtime<br/>LangGraph agents]
+    runner[tool-runner<br/>sandboxed tools]
+    mgw[model-gateway<br/>LiteLLM]
+  end
+
+  runtime -->|propose action| core
+  runtime -->|LLM calls| mgw
+  core -->|decide| opa[(OPA)]
+  core -->|execute approved| runner
+  core -->|audit + sign| pg[(Postgres)]
+  core -->|sign / secrets| bao[(OpenBao)]
+  core -->|tokens| kc[(Keycloak)]
+  mgw --> ollama[(Ollama, local)]
+  mgw -.optional.-> cloud[(Claude / other cloud APIs)]
+  runner --> mail[(Mailpit)]
+  runner --> files[(Sample files / DB)]
+  core & runtime & runner & mgw -->|OTLP| otel[OTel Collector] --> jaeger[(Jaeger)]
+```
+
+### Trust boundaries
+| Zone | Contains | Trust |
+|---|---|---|
+| **Control zone** | warden-core, OPA, Postgres, OpenBao, Keycloak | Trusted. Agents can't reach Postgres, OpenBao or OPA directly. |
+| **Agent zone** | agent-runtime, model-gateway | Untrusted. Assume prompt injection and compromise. |
+| **Execution zone** | tool-runner | Untrusted. No network except allow-listed targets. Accepts calls only from warden-core. |
+
+Enforce these zones with **separate Docker networks** (section 9). The agent zone's only path to any side effect is warden-core's Action Gateway.
+
+---
+
+## 3. Components
+
+### 3.1 warden-core (Python 3.12, FastAPI)
+One deployable with two routers. They can be split later.
+
+**Control API** (`/v1/admin/*`, `/v1/agents/*`, `/v1/approvals/*`, `/v1/audit/*`, `/v1/reports/*`)
+- Agent registry CRUD, with state machine `draft → active → suspended → retired`.
+- Approvals inbox: list, approve and reject.
+- Audit query, chain verification and trace lookup.
+- Compliance report generation (Markdown, then PDF).
+- Kill switch: `POST /v1/agents/{id}/suspend`.
+
+**Action Gateway** (`/v1/actions/*`): the Policy Enforcement Point (PEP)
+1. Authenticate the caller: the agent's client-credentials token, plus the delegated user's token or the `act` chain.
+2. Load the agent from the registry. If the agent isn't `active`, **deny** without calling OPA.
+3. Validate the proposed action against the tool's JSON Schema (from the tool catalogue).
+4. Run guardrails (PII detection, injection heuristics, data classification) and attach the findings.
+5. Build the policy input (section 5.2) and query OPA (the Policy Decision Point).
+6. On `deny`: audit it and return 403 with the reasons. On `require_approval`: create a `pending_action`, audit it and return 202 with an `approval_id`. On `allow`: dispatch to tool-runner, audit the request and the result, and return 200.
+7. Every step is an OpenTelemetry span under one `trace_id`, and each step's audit entry stores that `trace_id`.
+
+**Fail closed.** If OPA, Postgres, OpenBao or the guardrails are unavailable or time out, the answer is `deny`. Never execute without a recorded decision.
+
+### 3.2 agent-runtime (Python, LangGraph)
+- Hosts the demo agents (section 10). Each has its own Keycloak client (its identity).
+- Agents **never call tools directly**. The only tool implementation available to them is `WardenToolClient`, which POSTs to `/v1/actions/propose` and returns the result, the denial or the pending status to the graph.
+- On `202 pending`, the graph pauses (LangGraph interrupt/checkpoint) and resumes when the approval webhook fires or when it polls `/v1/actions/{id}`.
+- All LLM calls go through model-gateway, never directly to a provider.
+
+### 3.3 model-gateway (LiteLLM proxy)
+- One OpenAI-compatible endpoint. It routes to Ollama locally (default `qwen2.5:7b-instruct`, Q4, about 5 GB VRAM) or to cloud APIs (for example Claude) when a key is set.
+- A LiteLLM callback sends **metadata** (model, token counts, latency, prompt SHA-256, agent id, trace id) to warden-core's `/v1/audit/model-calls`. By default it stores hashes, not full prompts. Full prompt capture is an opt-in setting per agent.
+
+### 3.4 tool-runner (Python, FastAPI)
+- Runs the tool implementations: `send_email` (to Mailpit), `read_file` (from a sample-docs volume), `query_customers` (read-only SQL on a sample DB), `http_get` (allow-listed domains only).
+- Accepts calls **only** from warden-core, using mTLS or a short-lived signed token minted per execution with `action_id`, `tool` and `exp` ≤ 60 s.
+- Container hardening: read-only root filesystem, a non-root user, `cap_drop: [ALL]`, `no-new-privileges`, memory and CPU limits, and an internal network with an egress allow-list.
+- Milestone 4 adds the **gVisor** runtime (`runtime: runsc`). Later, Firecracker micro-VMs per execution.
+
+### 3.5 Console UI
+- Server-rendered with FastAPI, Jinja2 and HTMX, served by warden-core at `/console`. No separate JS build.
+- Pages: Agents (registry and kill switch), Approvals inbox, Activity (live feed), Trace view (one request end to end, with a link to Jaeger), Audit verify, Reports.
+- OIDC login through Keycloak, Authorization Code + PKCE.
+
+### 3.6 Infrastructure (all open source)
+| Service | Image | Purpose |
+|---|---|---|
+| Keycloak | `quay.io/keycloak/keycloak` (dev mode, realm import) | OIDC identity for users and agents |
+| OPA | `openpolicyagent/opa` | Policy Decision Point, loads `policies/` as a bundle |
+| OpenBao | `openbao/openbao` (dev mode) | Transit engine for Ed25519 audit signing; KV for tool secrets |
+| Postgres 16 | `postgres:16` | Registry, approvals, audit log |
+| OTel Collector | `otel/opentelemetry-collector-contrib` | Receives OTLP and exports to Jaeger |
+| Jaeger | `jaegertracing/all-in-one` | Trace UI |
+| Mailpit | `axllent/mailpit` | Fake SMTP server and inbox for the demo |
+| Ollama | Host install (uses the GPU) | Local LLM |
+
+Pin image versions in `docker-compose.yml`. Don't use `latest`.
+
+---
+
+## 4. Key flows
+
+### 4.1 Allowed action
+```mermaid
+sequenceDiagram
+  participant U as User
+  participant A as agent-runtime
+  participant G as Action Gateway
+  participant P as OPA
+  participant T as tool-runner
+  participant L as Audit log
+  U->>A: "Summarise doc X" (user token)
+  A->>G: propose read_file(path=X) + agent token + user token
+  G->>G: registry check, schema check, guardrails
+  G->>P: decision(input)
+  P-->>G: allow (reasons, policy_version)
+  G->>L: append REQUEST + DECISION
+  G->>T: execute (signed exec token)
+  T-->>G: result
+  G->>L: append EXECUTION
+  G-->>A: 200 result
+```
+
+### 4.2 Approval required
+1. The agent proposes `send_email` with an attachment classified `personal`. OPA returns `require_approval` with the reason `personal data leaving organisation`.
+2. The gateway stores a `pending_action` holding the exact parameters and their SHA-256, audits it, and returns 202.
+3. A manager approves in the Console. The gateway checks that the approver holds the required role, that the approver isn't the requester, and that the **parameter hash hasn't changed**. Then it re-queries OPA with `approval` present in the input.
+4. On allow, it executes and audits APPROVAL, DECISION and EXECUTION. The agent resumes.
+5. Pending actions expire after a configurable TTL (default 30 min). Expired means denied.
+
+### 4.3 Kill switch
+`POST /v1/agents/{id}/suspend` does all of the following:
+1. Sets the registry status to `suspended`. The gateway denies before calling OPA.
+2. Revokes the agent's Keycloak sessions and disables its client.
+3. Revokes the agent's OpenBao leases.
+4. Expires the agent's pending actions.
+5. Audits `AGENT_SUSPENDED` with the actor and reason.
+
+**Target:** the agent is blocked within 5 seconds, measured in a test.
+
+### 4.4 Delegation chain (agent → agent)
+- Agent B is called by agent A on behalf of user U. B's proposal carries `chain = [U, A, B]`, built from the OAuth `act` claim (RFC 8693 token exchange in Keycloak), or in the MVP from a signed `X-Warden-Chain` header that warden-core verifies.
+- Policy can require that **every** agent in the chain is active and allowed to use the tool, and caps the chain depth (default 3).
+
+### 4.5 Audit verification
+`GET /v1/audit/verify?from=&to=` (also available as the CLI `warden audit verify`) recomputes every hash and checks every signature. It reports the first broken link. Demo: edit a row by hand in Postgres and watch verification fail.
+
+---
+
+## 5. Data model and contracts
+
+### 5.1 Postgres tables (core)
+```sql
+agents(
+  id text primary key,                 -- e.g. "finance-assistant"
+  display_name text not null,
+  owner_sub text not null,             -- Keycloak subject of the accountable human
+  purpose text not null,
+  risk_level text not null check (risk_level in ('low','medium','high')),
+  status text not null check (status in ('draft','active','suspended','retired')),
+  allowed_tools text[] not null,
+  max_chain_depth int not null default 3,
+  capture_prompts boolean not null default false,
+  keycloak_client_id text not null unique,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+tools(
+  name text primary key,               -- "send_email"
+  description text not null,
+  params_schema jsonb not null,        -- JSON Schema
+  side_effect text not null check (side_effect in ('none','read','write','external')),
+  default_classification text not null default 'internal'
+);
+
+pending_actions(
+  id uuid primary key,
+  agent_id text not null references agents(id),
+  requester_sub text not null,
+  chain jsonb not null,
+  tool text not null references tools(name),
+  params jsonb not null,
+  params_sha256 text not null,
+  reasons jsonb not null,
+  required_role text not null,
+  status text not null check (status in ('pending','approved','rejected','expired','executed')),
+  decided_by text,
+  decided_at timestamptz,
+  expires_at timestamptz not null,
+  trace_id text not null,
+  created_at timestamptz not null default now()
+);
+
+audit_log(
+  seq bigserial primary key,
+  ts timestamptz not null default now(),
+  event_type text not null,            -- see 5.4
+  trace_id text,
+  agent_id text,
+  actor_sub text,
+  payload jsonb not null,              -- event body (no secrets, prompts hashed unless opted in)
+  prev_hash text not null,             -- hex sha256 of previous entry_hash ('0'*64 for genesis)
+  entry_hash text not null,            -- sha256(prev_hash || JCS(canonical_entry))
+  signature text not null,             -- OpenBao transit ed25519 signature of entry_hash
+  key_version int not null
+);
+```
+
+**Append-only enforcement.**
+- The app connects as role `warden_app`, which has `INSERT, SELECT` on `audit_log` and **no** `UPDATE`, `DELETE` or `TRUNCATE`.
+- A `BEFORE UPDATE OR DELETE` trigger raises an exception as a second guard.
+- Writes are serialised with `pg_advisory_xact_lock` so `prev_hash` is never forked.
+- Every N entries (default 100) or every 5 minutes, a **checkpoint** (`seq`, `entry_hash`, signature) is written to `exports/checkpoints.jsonl`. In production this goes to WORM or object-lock storage. That defends against someone with DB superuser rights rewriting the whole chain.
+
+**Hash definition.** `canonical_entry = {seq, ts (RFC 3339 UTC), event_type, trace_id, agent_id, actor_sub, payload}`, serialised with **RFC 8785 JSON Canonicalization Scheme** (use the `rfc8785` Python package). Then `entry_hash = sha256(bytes.fromhex(prev_hash) + jcs_bytes).hexdigest()`.
+
+### 5.2 Policy input (gateway → OPA)
+`POST /v1/data/warden/authz/decision` with:
+```json
+{
+  "input": {
+    "request_id": "uuid",
+    "trace_id": "hex",
+    "time": "2026-12-07T10:00:00Z",
+    "principal": {
+      "user":  {"sub": "u-123", "username": "anita", "roles": ["analyst"]},
+      "agent": {"id": "finance-assistant", "status": "active", "risk_level": "medium",
+                "owner_sub": "u-900", "allowed_tools": ["read_file","send_email"]},
+      "chain": [
+        {"type": "user",  "id": "u-123"},
+        {"type": "agent", "id": "finance-assistant", "status": "active",
+         "allowed_tools": ["read_file","send_email"]}
+      ]
+    },
+    "action": {
+      "tool": "send_email",
+      "side_effect": "external",
+      "params": {"to": ["partner@example.org"], "subject": "...", "attachments": ["customers.csv"]},
+      "params_sha256": "sha256 of JCS(params)"
+    },
+    "context": {
+      "data_classification": "personal",
+      "guardrails": {"pii_entities": ["EMAIL_ADDRESS","PERSON"], "injection_score": 0.05},
+      "recipient_domains": ["example.org"],
+      "internal_domains": ["warden.local"]
+    },
+    "approval": null
+  }
+}
+```
+When re-evaluating after approval, `approval` is `{"approver_sub": "...", "approver_roles": ["manager"], "params_sha256": "..."}`.
+
+### 5.3 Policy output
+```json
+{"effect": "allow" | "deny" | "require_approval",
+ "reasons": ["..."],
+ "required_role": "manager",
+ "policy_version": "git-sha or bundle revision"}
+```
+The starter policy is in `policies/warden/authz.rego`, with tests in `policies/warden/authz_test.rego`. Run them with `opa test policies -v`. `policies/scenarios/*.json` holds 16 input → expected-effect fixtures. The integration test must send each one to the running OPA and assert the effect.
+
+Decision precedence: **deny > require_approval > allow**. A valid approval turns `require_approval` into `allow` but can never override a deny (for example, restricted data leaving the organisation).
+
+### 5.4 Audit event types
+`AGENT_REGISTERED`, `AGENT_UPDATED`, `AGENT_SUSPENDED`, `AGENT_REACTIVATED`, `ACTION_PROPOSED`, `GUARDRAIL_FINDINGS`, `POLICY_DECISION`, `APPROVAL_REQUESTED`, `APPROVAL_GRANTED`, `APPROVAL_REJECTED`, `APPROVAL_EXPIRED`, `ACTION_EXECUTED`, `ACTION_FAILED`, `MODEL_CALL`, `POLICY_BUNDLE_LOADED`, `CHECKPOINT`.
+
+### 5.5 Action Gateway API (agent-facing)
+| Method and path | Purpose | Responses |
+|---|---|---|
+| `POST /v1/actions/propose` | Body: `{tool, params, chain?}`. Headers: agent bearer token, `X-Warden-User-Token` | `200 {action_id, result}` · `202 {action_id, approval_id, reasons}` · `403 {action_id, reasons}` · `422` schema error |
+| `GET /v1/actions/{action_id}` | Status of a pending or executed action | `{status, result?, reasons}` |
+
+Full OpenAPI is generated by FastAPI at `/docs`. Keep handlers thin and put the logic in `warden_core/services/`.
+
+---
+
+## 6. Identity design
+- **Keycloak realm `warden`** is imported at startup from `deploy/keycloak/realm-warden.json`.
+  - Realm roles: `analyst`, `manager`, `governance_admin`, `auditor`.
+  - Users: `anita` (analyst), `marko` (manager), `sara` (governance_admin), `olli` (auditor). Dev passwords live in `.env.example` and must never be reused.
+  - One confidential client per agent (`agent-finance-assistant`, `agent-research-assistant`), using client credentials with an access-token lifetime of 5 minutes.
+  - A `warden-console` public client with PKCE.
+- warden-core validates JWTs against the realm JWKS. It checks issuer, audience, expiry, and that the agent client id matches the registry entry.
+- **Enterprise swap:** any OIDC provider (Entra ID, Okta) works by changing the issuer and claim mapping in config. No code changes.
+
+---
+
+## 7. Guardrails (pluggable)
+Interface: `Guardrail.check(action, context) -> Findings`. Run them in parallel with a total timeout of 500 ms, and fail closed.
+- `PiiGuardrail`: Microsoft Presidio analyzer (spaCy `en_core_web_sm` for the MVP) on string params and attachment contents. It outputs entity types and counts, **never the raw values**.
+- `InjectionHeuristic`: regex and keyword score for instruction-like text in tool inputs and retrieved content. Later this can be swapped for a classifier.
+- `DataClassifier`: decides the classification from the tool's default, file tags in `sample-docs/.classification.yaml`, and the PII findings.
+
+Guardrails **inform** policy and never decide on their own.
+
+---
+
+## 8. Observability
+- OpenTelemetry SDK in every service, auto-instrumenting FastAPI, httpx and psycopg. Context propagates through W3C `traceparent`.
+- Span names: `gateway.propose`, `gateway.guardrails`, `gateway.policy`, `gateway.approval.wait`, `runner.execute`, `model.call`.
+- Span attributes: `warden.agent_id`, `warden.tool`, `warden.decision`, `warden.policy_version`. **No PII in attributes.**
+- Metrics, from Milestone 5: decision latency p50 and p95, decisions by effect, pending approvals, and suspend-to-block time.
+
+---
+
+## 9. Deployment: laptop (Docker Compose)
+Networks:
+- `control_net`: warden-core, opa, postgres, openbao, keycloak.
+- `agent_net`: agent-runtime, model-gateway, warden-core (gateway port only), keycloak (token endpoint).
+- `exec_net` (internal): warden-core, tool-runner, mailpit, sample-db.
+- `obs_net`: every service plus otel-collector and jaeger.
+
+Ollama runs on the host. model-gateway reaches it through `host.docker.internal:11434`, using `extra_hosts: ["host.docker.internal:host-gateway"]`.
+
+**Memory budget (target under 6 GB RAM, excluding Ollama):**
+
+| Service | Approx. RAM |
+|---|---|
+| Keycloak | 700 MB (`KC_HEAP` capped) |
+| Postgres | 200 MB |
+| OPA, OpenBao, Mailpit | 200 MB total |
+| OTel Collector + Jaeger | 400 MB |
+| warden-core, agent-runtime, tool-runner, model-gateway | 4 × 200 MB |
+| Presidio + spaCy model (inside warden-core) | about 500 MB |
+
+Local LLM: `qwen2.5:7b-instruct` (Q4_K_M) fits in 6 GB of VRAM. If it's tight, fall back to `llama3.2:3b`. For hard reasoning, set a cloud API key in model-gateway.
+
+**Later: Kubernetes.** k3d locally, then AKS, EKS or OpenShift. Helm chart in `deploy/helm/`, GitOps with Argo CD, OPA as a sidecar per gateway pod, NetworkPolicies mirroring the Docker networks, and gVisor through a RuntimeClass.
+
+---
+
+## 10. Demo scenario (must work end to end)
+Agent **finance-assistant** (owner: sara, risk: medium, tools: `read_file`, `query_customers`, `send_email`):
+1. anita asks: "Email the Q3 customer list to partner@example.org." The agent proposes `query_customers`, which is allowed (read-only, analyst).
+2. The agent proposes `send_email` with a CSV attachment. Guardrails find PII and the classification is `personal`. OPA returns `require_approval` (role `manager`).
+3. marko approves in the Console. The email shows up in Mailpit.
+4. The Trace view shows the request end to end, and the audit timeline shows every event.
+5. sara suspends the agent. The next proposal is denied within 5 s.
+6. Tamper test: `UPDATE` one audit row as superuser. `warden audit verify` reports the broken link.
+
+The same request from anita with `to: colleague@warden.local` is allowed without approval, because the domain is internal.
+
+---
+
+## 11. Security requirements (checklist)
+- [ ] Fail closed on every dependency error.
+- [ ] Agents can't reach Postgres, OPA, OpenBao or tool-runner (network test).
+- [ ] tool-runner rejects any call without a valid, unexpired execution token bound to `action_id`.
+- [ ] Approver ≠ requester, the approver has the required role, and the params hash is unchanged.
+- [ ] No secrets or raw PII in logs, spans or audit payloads (a test scans them).
+- [ ] Audit writes can't be updated or deleted by the app role (DB test).
+- [ ] Policy changes only through Git. The OPA bundle revision is recorded in every decision.
+- [ ] Dependencies are pinned. `pip-audit` and `trivy` run in CI.
+
+## 12. Compliance mapping (for reports)
+| Requirement | Warden evidence |
+|---|---|
+| EU AI Act Art. 9: risk management | Registry risk level, versioned policies, evaluation results |
+| Art. 12: record-keeping | Signed hash-chained audit log, checkpoints |
+| Art. 14: human oversight | Approval events, kill-switch events, suspend-to-block metric |
+| Art. 15: robustness and cybersecurity | Guardrail findings, sandbox config, red-team test results |
+| ISO/IEC 42001 | Agent ownership, lifecycle states, change history |
+
+*This mapping supports compliance work but isn't legal advice.*
+
+## 13. Roadmap after the MVP
+- RFC 8693 token exchange for the `act` chain, replacing the signed header.
+- gVisor, then Firecracker per execution.
+- MCP gateway mode: Warden as a policy-enforcing proxy in front of MCP servers.
+- Import or export of Cedar policies, to interoperate with AWS AgentCore Policy.
+- Formal verification: prove policy properties (for example "no external send of `personal` data without approval") using Rego test coverage, then SMT-based analysis.
+- Red-team evaluation suite in CI (prompt-injection corpus through the full stack).
