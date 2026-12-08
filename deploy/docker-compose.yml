@@ -59,7 +59,7 @@ services:
     mem_limit: 128m
 
   openbao:
-    image: openbao/openbao:2.1.0
+    image: openbao/openbao:2.7.3
     command: ["server", "-dev", "-dev-root-token-id=${OPENBAO_DEV_ROOT_TOKEN:-dev-root-token}", "-dev-listen-address=0.0.0.0:8200"]
     cap_add: [IPC_LOCK]
     ports: ["127.0.0.1:8200:8200"]
@@ -71,7 +71,7 @@ services:
       retries: 20
 
   openbao-init:
-    image: openbao/openbao:2.1.0
+    image: openbao/openbao:2.7.3
     depends_on:
       openbao: {condition: service_healthy}
     entrypoint: ["/bin/sh", "/init.sh"]
