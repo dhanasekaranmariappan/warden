@@ -1,10 +1,16 @@
 COMPOSE := docker compose --env-file .env -f deploy/docker-compose.yml
 OPA_IMAGE := openpolicyagent/opa:1.0.0
 
-.PHONY: help env up down logs ps test integration policy-test lint smoke
+.PHONY: help check-uv install env up down logs ps test integration policy-test lint smoke
 
 help:            ## Show this help
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-14s %s\n", $$1, $$2}'
+
+check-uv:
+	@command -v uv >/dev/null 2>&1 || { echo "uv is not installed. Run: curl -LsSf https://astral.sh/uv/install.sh | sh  then open a new terminal."; exit 1; }
+
+install: check-uv ## Create the project's virtual environment (.venv) with all dependencies
+	uv sync
 
 env:             ## Create .env from the example (dev values only)
 	@test -f .env || cp .env.example .env
@@ -22,19 +28,19 @@ logs:            ## Follow logs
 ps:              ## Show service status
 	$(COMPOSE) ps
 
-test:            ## Unit tests
+test: check-uv    ## Unit tests
 	uv run pytest -q
 
-integration:     ## Policy scenarios against the running OPA
+integration: check-uv ## Policy scenarios against the running OPA
 	uv run pytest -q -m integration
 
 policy-test:     ## Rego unit tests (runs in the OPA container)
 	docker run --rm -v "$(CURDIR)/policies:/policies:ro" $(OPA_IMAGE) test /policies/warden -v
 
-lint:            ## Ruff + mypy
+lint: check-uv    ## Ruff + mypy
 	uv run ruff check .
 	uv run ruff format --check .
 	uv run mypy
 
-smoke: env       ## M0 acceptance checks against the running stack
+smoke: check-uv env ## M0 acceptance checks against the running stack
 	uv run --env-file .env python scripts/smoke_test.py

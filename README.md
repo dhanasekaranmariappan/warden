@@ -14,6 +14,7 @@ Warden is an open, vendor-neutral control layer for AI agents. It gives every ag
 
 ## Quick start (Ubuntu, Docker, uv)
 ```bash
+make install       # one-time: creates .venv with uv (install uv first: curl -LsSf https://astral.sh/uv/install.sh | sh)
 make up            # Postgres, Keycloak, OPA, OpenBao, OTel Collector, Jaeger, Mailpit
 make smoke         # M0 checks: user + agent tokens, 16 policy scenarios, Ed25519 signing
 make policy-test   # Rego unit tests
