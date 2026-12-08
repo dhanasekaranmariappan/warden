@@ -1,0 +1,176 @@
+"""warden-core HTTP API. Handlers stay thin; logic lives in warden_core.services."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Annotated, Any
+
+import httpx
+import psycopg
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+from warden_common.settings import Settings
+from warden_common.telemetry import setup_tracing
+
+from warden_core.audit import AuditWriter, OpenBaoTransitSigner, Signer, SigningError
+from warden_core.auth import AuthError, TokenVerifier, UserIdentity, bearer
+from warden_core.services.gateway import Gateway
+from warden_core.services.guardrails import Guardrails, StubGuardrails
+from warden_core.services.policy import OpaClient, PolicyEngine
+from warden_core.services.registry import Agent, Registry, RegistryError
+
+ADMIN_ROLE = "governance_admin"
+
+
+@dataclass
+class Deps:
+    verifier: TokenVerifier
+    registry: Registry
+    gateway: Gateway
+
+
+def build_deps(
+    settings: Settings,
+    *,
+    signer: Signer | None = None,
+    verifier: TokenVerifier | None = None,
+    policy: PolicyEngine | None = None,
+    guardrails: Guardrails | None = None,
+    runner: httpx.Client | None = None,
+) -> Deps:
+    signer = signer or OpenBaoTransitSigner(
+        settings.openbao_addr, settings.openbao_dev_root_token, settings.warden_audit_signing_key
+    )
+    audit = AuditWriter(settings.warden_app_db_url, signer)
+    registry = Registry(settings.warden_app_db_url, audit)
+    gateway = Gateway(
+        registry=registry,
+        policy=policy or OpaClient(settings.opa_url, settings.opa_timeout_seconds),
+        guardrails=guardrails or StubGuardrails(),
+        audit=audit,
+        runner=runner or httpx.Client(base_url=settings.tool_runner_url, timeout=10),
+        exec_secret=settings.tool_exec_secret,
+        internal_domains=settings.internal_domains,
+    )
+    verifier = verifier or TokenVerifier.from_jwks_url(
+        issuer=settings.warden_oidc_issuer,
+        audience=settings.warden_oidc_audience,
+        jwks_url=settings.warden_oidc_jwks_url,
+    )
+    return Deps(verifier=verifier, registry=registry, gateway=gateway)
+
+
+class ProposeBody(BaseModel):
+    tool: str = Field(min_length=1, max_length=64)
+    params: dict[str, Any]
+
+
+class AgentBody(BaseModel):
+    id: str
+    display_name: str
+    owner_sub: str
+    purpose: str
+    risk_level: str
+    allowed_tools: list[str]
+    keycloak_client_id: str
+    status: str = "draft"
+
+
+class TransitionBody(BaseModel):
+    to: str
+    reason: str = Field(min_length=3, max_length=500)
+
+
+def get_deps(request: Request) -> Deps:
+    d: Deps = request.app.state.deps
+    return d
+
+
+DepsDep = Annotated[Deps, Depends(get_deps)]
+
+
+def require_admin(
+    d: DepsDep, authorization: Annotated[str | None, Header()] = None
+) -> UserIdentity:
+    user = d.verifier.user(bearer(authorization))
+    if ADMIN_ROLE not in user.roles:
+        raise HTTPException(403, "governance_admin role required")
+    return user
+
+
+AdminDep = Annotated[UserIdentity, Depends(require_admin)]
+
+
+def create_app(deps: Deps | None = None) -> FastAPI:
+    setup_tracing("warden-core")
+    app = FastAPI(title="Warden core", version="0.2.0")
+    app.state.deps = deps or build_deps(Settings())
+
+    @app.exception_handler(AuthError)
+    def _auth_error(_: Request, exc: AuthError) -> JSONResponse:
+        return JSONResponse({"detail": str(exc)}, status_code=401)
+
+    @app.exception_handler(SigningError)
+    @app.exception_handler(psycopg.Error)
+    def _unavailable(_: Request, exc: Exception) -> JSONResponse:
+        # Audit or registry unavailable: nothing may run (fail closed).
+        return JSONResponse(
+            {"detail": "audit or registry unavailable; action denied", "decision": "deny"},
+            status_code=503,
+        )
+
+    @app.get("/healthz")
+    def healthz() -> dict[str, str]:
+        return {"status": "ok"}
+
+    # -- Action Gateway (agent-facing) --------------------------------------------------
+
+    @app.post("/v1/actions/propose")
+    def propose(
+        body: ProposeBody,
+        d: DepsDep,
+        authorization: Annotated[str | None, Header()] = None,
+        x_warden_user_token: Annotated[str | None, Header()] = None,
+    ) -> JSONResponse:
+        client_id = d.verifier.agent_client_id(bearer(authorization))
+        if not x_warden_user_token:
+            raise AuthError("missing X-Warden-User-Token")
+        user = d.verifier.user(x_warden_user_token)
+        result = d.gateway.propose(
+            agent_client_id=client_id, user=user, tool_name=body.tool, params=body.params
+        )
+        return JSONResponse(result.body, status_code=result.status_code)
+
+    # -- Control API (governance) -------------------------------------------------------
+
+    @app.get("/v1/admin/agents")
+    def list_agents(d: DepsDep, _: AdminDep) -> list[dict[str, Any]]:
+        return [a.to_dict() for a in d.registry.agents()]
+
+    @app.post("/v1/admin/agents", status_code=201)
+    def register_agent(body: AgentBody, d: DepsDep, user: AdminDep) -> dict[str, Any]:
+        try:
+            agent = d.registry.register(Agent(**body.model_dump()), actor_sub=user.username)
+        except RegistryError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return agent.to_dict()
+
+    @app.post("/v1/admin/agents/{agent_id}/transition")
+    def transition(
+        agent_id: str, body: TransitionBody, d: DepsDep, user: AdminDep
+    ) -> dict[str, Any]:
+        try:
+            agent = d.registry.transition(
+                agent_id, body.to, actor_sub=user.username, reason=body.reason
+            )
+        except RegistryError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return agent.to_dict()
+
+    return app
+
+
+def app_factory() -> FastAPI:
+    """uvicorn entry point: uvicorn --factory warden_core.api.app:app_factory"""
+    return create_app()

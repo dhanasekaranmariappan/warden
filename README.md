@@ -10,7 +10,7 @@ Warden is an open, vendor-neutral control layer for AI agents. It gives every ag
 - a **kill switch** that blocks an agent everywhere within seconds;
 - **portability**: runs on a laptop with Docker Compose and moves to Kubernetes on any cloud or on-prem.
 
-> Status: **M1** (tamper-evident audit log) on top of M0 (infrastructure, starter policies, CI). Implementation follows `docs/BUILD_PLAN.md`.
+> Status: **M2** (agent registry, Action Gateway, tool-runner) on top of M1 (tamper-evident audit log) and M0 (infrastructure, policies, CI). Implementation follows `docs/BUILD_PLAN.md`.
 
 ## Quick start (Ubuntu, Docker, uv)
 ```bash
@@ -23,8 +23,10 @@ make migrate       # create the audit_log table, triggers and the warden_app rol
 make audit-test    # M1 checks: 1,000 appends, tamper detection, 50 concurrent writers, fail-closed
 make audit-demo    # write 20 signed events, then:
 make audit-verify  # recompute the hash chain and check every signature
+make gateway-test  # M2 checks: registry, fail-closed policy, exec tokens, one trace id end to end
+make gateway-demo  # allow, deny, suspend, deny, reactivate with real Keycloak tokens
 ```
-UIs: Keycloak http://localhost:8080 · Jaeger http://localhost:16686 · Mailpit http://localhost:8025
+UIs: Warden API http://localhost:8000/docs · Keycloak http://localhost:8080 · Jaeger http://localhost:16686 · Mailpit http://localhost:8025
 
 Every push runs CI on GitHub: Rego tests, the 16 policy scenarios against a live OPA (the release gate), lint, type checks, unit tests and a Compose check. CodeQL and Dependabot cover security.
 

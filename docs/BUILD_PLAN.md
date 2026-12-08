@@ -34,7 +34,9 @@ Run locally: `make up && make migrate && make audit-test`, then `make audit-demo
 - [x] Test: 50 concurrent appends leave no fork (exactly one chain).
 - [x] Test: when OpenBao is down, the append fails and nothing is written.
 
-## M2: Registry, Action Gateway and OPA, with allow and deny only (day 5–8)
+## M2: Registry, Action Gateway and OPA, with allow and deny only (day 5–8) ✅ Done
+
+Run locally: `make up && make gateway-test && make gateway-demo && make audit-verify`.
 **Build**
 - Tables `agents` and `tools` with seed data (finance-assistant, research-assistant and four tools).
 - Control API: agent CRUD and lifecycle transitions (governance_admin only), all audited.
@@ -44,11 +46,11 @@ Run locally: `make up && make migrate && make audit-test`, then `make audit-demo
 - OpenTelemetry in both services, with traces visible in Jaeger.
 
 **Acceptance**
-- [ ] Integration test: each `policies/scenarios/*.json` whose expected effect is `allow` or `deny` gives the same effect through the gateway.
-- [ ] Suspended or unregistered agent: 403, and OPA is never called (verified with a mock or the OPA decision log).
-- [ ] With OPA stopped: 403 `policy engine unavailable`, the audit has a DECISION with `effect: deny`, and no tool executes.
-- [ ] A direct call to tool-runner without an exec token returns 401.
-- [ ] One `trace_id` links the gateway spans, the runner span and every audit row.
+- [x] Integration test: every `policies/scenarios/*.json` gives its expected effect through the gateway's policy client, and realistic requests through the full gateway give the expected allow or deny (`tests/integration/test_gateway.py`). *Changed from the original wording: the gateway builds the policy input itself from tokens, the registry and guardrails, so fixtures that use M3/M4 features (approvals, delegation chains, guardrail scores) can't be replayed as HTTP requests until those features exist.*
+- [x] Suspended or unregistered agent: 403, and OPA is never called (verified with a mock or the OPA decision log).
+- [x] With OPA stopped: 403 `policy engine unavailable`, the audit has a DECISION with `effect: deny`, and no tool executes.
+- [x] A direct call to tool-runner without an exec token returns 401.
+- [x] One `trace_id` links the gateway spans, the runner span and every audit row.
 
 ## M3: Approvals, guardrails and Console (day 9–13)
 **Build**

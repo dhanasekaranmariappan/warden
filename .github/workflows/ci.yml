@@ -36,7 +36,7 @@ jobs:
       - name: Scenario fixtures against the running OPA (release gate)
         env:
           OPA_URL: http://127.0.0.1:8181
-        run: uv run pytest -q -m integration
+        run: uv run pytest -q -m integration tests/integration/test_policy_scenarios.py
 
   python:
     name: Lint + unit tests
@@ -50,16 +50,25 @@ jobs:
       - run: uv run mypy
       - run: uv run pytest -q
 
-  audit:
-    name: Audit log (Postgres + OpenBao)
+  integration:
+    name: Audit log + gateway (Postgres, OpenBao, OPA)
     runs-on: ubuntu-latest
     env:
       WARDEN_TEST_ADMIN_DB_URL: postgresql://warden:ci-pass@127.0.0.1:5432/postgres
       WARDEN_TEST_OPENBAO_ADDR: http://127.0.0.1:8200
       OPENBAO_DEV_ROOT_TOKEN: ci-root
+      OPA_URL: http://127.0.0.1:8181
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
+      - uses: open-policy-agent/setup-opa@v2
+        with:
+          version: 1.0.0
+
+      - name: Start OPA with the policies
+        run: |
+          opa run --server --addr=127.0.0.1:8181 policies/warden &
+          for i in $(seq 1 20); do curl -sf http://127.0.0.1:8181/health && break; sleep 1; done
 
       - name: Start Postgres and OpenBao (same images as deploy/docker-compose.yml)
         run: |
@@ -77,10 +86,10 @@ jobs:
           curl -sf -H "X-Vault-Token: ci-root" -X POST \
             -d '{"type":"ed25519"}' http://127.0.0.1:8200/v1/transit/keys/audit-signing
 
-      - name: M1 acceptance tests
-        run: >
-          uv run pytest -v -m integration -rs
-          tests/integration/test_audit_log.py tests/integration/test_openbao_signer.py
+      - name: M1 + M2 acceptance tests (no skips allowed)
+        run: |
+          uv run pytest -v -m integration -rs tests/integration/ | tee pytest.log
+          if grep -q " SKIPPED" pytest.log; then echo "Some integration tests were skipped"; exit 1; fi
 
   compose:
     name: Validate Docker Compose
@@ -89,3 +98,5 @@ jobs:
       - uses: actions/checkout@v4
       - run: cp .env.example .env
       - run: docker compose --env-file .env -f deploy/docker-compose.yml config --quiet
+      - name: Build the warden-app image
+        run: docker compose --env-file .env -f deploy/docker-compose.yml build migrate

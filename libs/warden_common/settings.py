@@ -13,6 +13,12 @@ class Settings(BaseSettings):
 
     warden_oidc_issuer: str = "http://localhost:8080/realms/warden"
     warden_oidc_audience: str = "warden-core"
+    # Where to fetch signing keys; inside Docker this is the internal Keycloak address.
+    warden_oidc_jwks_url: str = "http://localhost:8080/realms/warden/protocol/openid-connect/certs"
+
+    tool_runner_url: str = "http://localhost:8090"
+    tool_exec_secret: str = "change-me-dev-exec-secret-32-bytes-min"  # noqa: S105  (dev only)
+    policy_version: str = "dev"
 
     # Used by tools you run on your laptop (CLI, migrations, tests): localhost ports.
     warden_admin_db_url: str = "postgresql://warden:change-me-dev@localhost:5432/warden"

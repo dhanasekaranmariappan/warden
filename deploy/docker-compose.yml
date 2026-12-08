@@ -35,6 +35,9 @@ services:
       KC_BOOTSTRAP_ADMIN_USERNAME: ${KEYCLOAK_ADMIN:-admin}
       KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:-change-me-dev}
       KC_HEALTH_ENABLED: "true"
+      # Tokens always say iss=http://localhost:8080/... whether fetched from the host or a container.
+      KC_HOSTNAME: http://localhost:8080
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
       JAVA_OPTS_KC_HEAP: "-XX:MaxRAMPercentage=60"
     volumes:
       - ./keycloak/realm-warden.json:/opt/keycloak/data/import/realm-warden.json:ro
@@ -92,7 +95,7 @@ services:
     ports:
       - "127.0.0.1:4317:4317"   # OTLP gRPC
       - "127.0.0.1:4318:4318"   # OTLP HTTP
-    networks: [obs_net]
+    networks: [obs_net, exec_net]   # exec_net so the internet-less tool-runner can send traces
     mem_limit: 192m
     depends_on: [jaeger]
 
@@ -110,3 +113,57 @@ services:
       - "127.0.0.1:8025:8025"   # inbox UI
     networks: [exec_net, obs_net]
     mem_limit: 64m
+
+  # --- Warden services (built from the repo's Dockerfile) -------------------------------
+
+  migrate:
+    build: {context: .., dockerfile: Dockerfile}
+    image: warden-app:dev
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      WARDEN_ADMIN_DB_URL: postgresql://warden:${POSTGRES_PASSWORD:-change-me-dev}@postgres:5432/warden
+      WARDEN_APP_DB_PASSWORD: ${WARDEN_APP_DB_PASSWORD:-change-me-dev}
+    depends_on:
+      postgres: {condition: service_healthy}
+    networks: [control_net]
+    restart: "no"
+
+  warden-core:
+    image: warden-app:dev
+    command: ["uvicorn", "--factory", "warden_core.api.app:app_factory", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      WARDEN_APP_DB_URL: postgresql://warden_app:${WARDEN_APP_DB_PASSWORD:-change-me-dev}@postgres:5432/warden
+      OPA_URL: http://opa:8181
+      OPENBAO_ADDR: http://openbao:8200
+      OPENBAO_DEV_ROOT_TOKEN: ${OPENBAO_DEV_ROOT_TOKEN:-dev-root-token}
+      WARDEN_AUDIT_SIGNING_KEY: ${WARDEN_AUDIT_SIGNING_KEY:-audit-signing}
+      WARDEN_OIDC_ISSUER: http://localhost:8080/realms/warden
+      WARDEN_OIDC_JWKS_URL: http://keycloak:8080/realms/warden/protocol/openid-connect/certs
+      TOOL_RUNNER_URL: http://tool-runner:8090
+      TOOL_EXEC_SECRET: ${TOOL_EXEC_SECRET:-change-me-dev-exec-secret-32-bytes-min}
+      INTERNAL_EMAIL_DOMAINS: ${INTERNAL_EMAIL_DOMAINS:-warden.local}
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+    ports: ["127.0.0.1:8000:8000"]
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      openbao-init: {condition: service_completed_successfully}
+      keycloak: {condition: service_healthy}
+      opa: {condition: service_started}
+      tool-runner: {condition: service_started}
+    networks: [control_net, agent_net, exec_net, obs_net]
+    mem_limit: 256m
+
+  tool-runner:
+    image: warden-app:dev
+    command: ["uvicorn", "--factory", "tool_runner.app:app_factory", "--host", "0.0.0.0", "--port", "8090"]
+    environment:
+      TOOL_EXEC_SECRET: ${TOOL_EXEC_SECRET:-change-me-dev-exec-secret-32-bytes-min}
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+    depends_on:
+      migrate: {condition: service_completed_successfully}   # ensures the image is built first
+    networks: [exec_net]     # internal network only: no internet, not reachable by agents
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 192m

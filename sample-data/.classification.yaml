@@ -1,0 +1,4 @@
+# Data classification of sample documents (used by guardrails from M3)
+docs/q3-summary.md: internal
+docs/travel-policy.md: public
+customers: personal

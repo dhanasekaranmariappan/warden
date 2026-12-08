@@ -1,7 +1,7 @@
 COMPOSE := docker compose --env-file .env -f deploy/docker-compose.yml
 OPA_IMAGE := openpolicyagent/opa:1.0.0
 
-.PHONY: help check-uv install env up down logs ps test integration policy-test lint smoke migrate audit-demo audit-verify audit-test
+.PHONY: help check-uv install env up down logs ps test integration policy-test lint smoke migrate audit-demo audit-verify audit-test gateway-test gateway-demo
 
 help:            ## Show this help
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-14s %s\n", $$1, $$2}'
@@ -15,9 +15,9 @@ install: check-uv ## Create the project's virtual environment (.venv) with all d
 env:             ## Create .env from the example (dev values only)
 	@test -f .env || cp .env.example .env
 
-up: env          ## Start the local stack
-	$(COMPOSE) up -d
-	@echo "Keycloak http://localhost:8080 | OPA :8181 | Jaeger http://localhost:16686 | Mailpit http://localhost:8025"
+up: env          ## Start the local stack (builds warden-core + tool-runner)
+	$(COMPOSE) up -d --build
+	@echo "Warden API http://localhost:8000/docs | Keycloak http://localhost:8080 | OPA :8181 | Jaeger http://localhost:16686 | Mailpit http://localhost:8025"
 
 down:            ## Stop the stack (keeps data)
 	$(COMPOSE) down
@@ -58,3 +58,11 @@ audit-test: check-uv env ## M1 acceptance tests against the local Postgres (crea
 	WARDEN_TEST_ADMIN_DB_URL=postgresql://warden:$${POSTGRES_PASSWORD:-change-me-dev}@localhost:5432/postgres \
 	WARDEN_TEST_OPENBAO_ADDR=http://localhost:8200 \
 	uv run --env-file .env pytest -q -m integration tests/integration/test_audit_log.py tests/integration/test_openbao_signer.py
+
+gateway-test: check-uv env ## M2 acceptance tests (Postgres + OPA from the running stack)
+	WARDEN_TEST_ADMIN_DB_URL=postgresql://warden:$${POSTGRES_PASSWORD:-change-me-dev}@localhost:5432/postgres \
+	OPA_URL=http://localhost:8181 \
+	uv run --env-file .env pytest -q -m integration tests/integration/test_gateway.py
+
+gateway-demo: check-uv env ## M2 walkthrough: allow, deny, suspend, deny, reactivate
+	uv run --env-file .env python scripts/gateway_demo.py
