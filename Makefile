@@ -1,7 +1,7 @@
 COMPOSE := docker compose --env-file .env -f deploy/docker-compose.yml
 OPA_IMAGE := openpolicyagent/opa:1.0.0
 
-.PHONY: help check-uv install env up down logs ps test integration policy-test lint smoke
+.PHONY: help check-uv install env up down logs ps test integration policy-test lint smoke migrate audit-demo audit-verify audit-test
 
 help:            ## Show this help
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-14s %s\n", $$1, $$2}'
@@ -44,3 +44,17 @@ lint: check-uv    ## Ruff + mypy
 
 smoke: check-uv env ## M0 acceptance checks against the running stack
 	uv run --env-file .env python scripts/smoke_test.py
+
+migrate: check-uv env ## Create/upgrade database tables (audit log) as the DB owner
+	uv run --env-file .env alembic upgrade head
+
+audit-demo: check-uv env ## Write 20 signed demo events to the audit log
+	uv run --env-file .env warden audit demo --count 20
+
+audit-verify: check-uv env ## Recompute the audit hash chain and check every signature
+	uv run --env-file .env warden audit verify
+
+audit-test: check-uv env ## M1 acceptance tests against the local Postgres (creates throwaway DBs)
+	WARDEN_TEST_ADMIN_DB_URL=postgresql://warden:$${POSTGRES_PASSWORD:-change-me-dev}@localhost:5432/postgres \
+	WARDEN_TEST_OPENBAO_ADDR=http://localhost:8200 \
+	uv run --env-file .env pytest -q -m integration tests/integration/test_audit_log.py tests/integration/test_openbao_signer.py
