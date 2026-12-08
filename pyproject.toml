@@ -9,7 +9,14 @@ dependencies = [
     "pydantic-settings>=2.4",
     "rfc8785>=0.1.4",
     "httpx>=0.27",
+    "psycopg[binary]>=3.2",
+    "sqlalchemy>=2.0",
+    "alembic>=1.14",
+    "cryptography>=43",
 ]
+
+[project.scripts]
+warden = "warden_core.cli:main"
 
 [dependency-groups]
 dev = [
@@ -24,12 +31,12 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["libs/warden_common"]
+packages = ["libs/warden_common", "services/warden_core"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = [
-    "integration: needs running services (OPA, Keycloak, OpenBao)",
+    "integration: needs running services (OPA, Postgres, OpenBao); skipped when their env vars are missing",
 ]
 addopts = "-m 'not integration'"
 
@@ -44,5 +51,10 @@ ignore = ["S101"]  # asserts are fine in tests
 [tool.mypy]
 python_version = "3.12"
 strict = true
-packages = ["warden_common"]
-mypy_path = "libs"
+packages = ["warden_common", "warden_core"]
+mypy_path = "libs:services"
+exclude = ["services/warden_core/db/migrations/"]
+
+[[tool.mypy.overrides]]
+module = ["rfc8785"]
+ignore_missing_imports = true

@@ -14,6 +14,11 @@ class Settings(BaseSettings):
     warden_oidc_issuer: str = "http://localhost:8080/realms/warden"
     warden_oidc_audience: str = "warden-core"
 
+    # Used by tools you run on your laptop (CLI, migrations, tests): localhost ports.
+    warden_admin_db_url: str = "postgresql://warden:change-me-dev@localhost:5432/warden"
+    warden_app_db_url: str = "postgresql://warden_app:change-me-dev@localhost:5432/warden"
+    openbao_host_addr: str = "http://localhost:8200"
+
     openbao_addr: str = "http://localhost:8200"
     openbao_dev_root_token: str = "dev-root-token"  # noqa: S105  (dev-only default)
     warden_audit_signing_key: str = "audit-signing"

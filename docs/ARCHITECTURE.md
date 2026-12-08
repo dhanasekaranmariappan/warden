@@ -222,7 +222,7 @@ pending_actions(
 );
 
 audit_log(
-  seq bigserial primary key,
+  seq bigint primary key,           -- contiguous 1,2,3…, assigned by the writer under the advisory lock (a gap = a deleted row)
   ts timestamptz not null default now(),
   event_type text not null,            -- see 5.4
   trace_id text,
@@ -240,6 +240,7 @@ audit_log(
 - The app connects as role `warden_app`, which has `INSERT, SELECT` on `audit_log` and **no** `UPDATE`, `DELETE` or `TRUNCATE`.
 - A `BEFORE UPDATE OR DELETE` trigger raises an exception as a second guard.
 - Writes are serialised with `pg_advisory_xact_lock` so `prev_hash` is never forked.
+- Payloads must be RFC 8785-safe JSON: no NaN/Infinity, integers within ±(2^53 − 1). Larger numbers go in as strings. An unsafe payload is rejected and nothing is written.
 - Every N entries (default 100) or every 5 minutes, a **checkpoint** (`seq`, `entry_hash`, signature) is written to `exports/checkpoints.jsonl`. In production this goes to WORM or object-lock storage. That defends against someone with DB superuser rights rewriting the whole chain.
 
 **Hash definition.** `canonical_entry = {seq, ts (RFC 3339 UTC), event_type, trace_id, agent_id, actor_sub, payload}`, serialised with **RFC 8785 JSON Canonicalization Scheme** (use the `rfc8785` Python package). Then `entry_hash = sha256(bytes.fromhex(prev_hash) + jcs_bytes).hexdigest()`.

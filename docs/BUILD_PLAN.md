@@ -19,7 +19,9 @@ Target machine: Ubuntu, 16 GB RAM, RTX 4050 (6 GB), Docker + Compose v2, Python 
 - [ ] A token for `anita` can be fetched from Keycloak with the password grant, dev only, in a script.
 - [ ] OpenBao signs and verifies a test payload with `transit/sign/audit-signing`.
 
-## M1: Audit log (day 3–4). Build this first, because everything writes to it.
+## M1: Audit log (day 3–4). Build this first, because everything writes to it. ✅ Done
+
+Run locally: `make up && make migrate && make audit-test`, then `make audit-demo && make audit-verify`.
 **Build**
 - Alembic migrations for `audit_log`, with `warden_app` role grants and the trigger that blocks UPDATE and DELETE (ARCHITECTURE §5.1).
 - `AuditWriter.append(event_type, payload, trace_id, agent_id, actor_sub)`: advisory lock, read the last hash, JCS-hash, sign with OpenBao, insert, all in one transaction.
@@ -27,10 +29,10 @@ Target machine: Ubuntu, 16 GB RAM, RTX 4050 (6 GB), Docker + Compose v2, Python 
 - Checkpoint export to `exports/checkpoints.jsonl`.
 
 **Acceptance**
-- [ ] Unit test: 1,000 appends, then verify reports OK.
-- [ ] Test: an `UPDATE` as `warden_app` fails, and an `UPDATE` as superuser makes verify report the exact broken `seq`.
-- [ ] Test: 50 concurrent appends leave no fork (exactly one chain).
-- [ ] Test: when OpenBao is down, the append fails and nothing is written.
+- [x] Unit test: 1,000 appends, then verify reports OK.
+- [x] Test: an `UPDATE` as `warden_app` fails, and an `UPDATE` as superuser makes verify report the exact broken `seq`.
+- [x] Test: 50 concurrent appends leave no fork (exactly one chain).
+- [x] Test: when OpenBao is down, the append fails and nothing is written.
 
 ## M2: Registry, Action Gateway and OPA, with allow and deny only (day 5–8)
 **Build**

@@ -50,6 +50,38 @@ jobs:
       - run: uv run mypy
       - run: uv run pytest -q
 
+  audit:
+    name: Audit log (Postgres + OpenBao)
+    runs-on: ubuntu-latest
+    env:
+      WARDEN_TEST_ADMIN_DB_URL: postgresql://warden:ci-pass@127.0.0.1:5432/postgres
+      WARDEN_TEST_OPENBAO_ADDR: http://127.0.0.1:8200
+      OPENBAO_DEV_ROOT_TOKEN: ci-root
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Start Postgres and OpenBao (same images as deploy/docker-compose.yml)
+        run: |
+          docker run -d --name pg -p 5432:5432 \
+            -e POSTGRES_USER=warden -e POSTGRES_PASSWORD=ci-pass postgres:16.6
+          docker run -d --name bao --cap-add IPC_LOCK -p 8200:8200 openbao/openbao:2.1.0 \
+            server -dev -dev-root-token-id=ci-root -dev-listen-address=0.0.0.0:8200
+          for i in $(seq 1 30); do docker exec pg pg_isready -U warden && break; sleep 1; done
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:8200/v1/sys/health && break; sleep 1; done
+
+      - name: Create the Ed25519 audit-signing key
+        run: |
+          curl -sf -H "X-Vault-Token: ci-root" -X POST \
+            -d '{"type":"transit"}' http://127.0.0.1:8200/v1/sys/mounts/transit
+          curl -sf -H "X-Vault-Token: ci-root" -X POST \
+            -d '{"type":"ed25519"}' http://127.0.0.1:8200/v1/transit/keys/audit-signing
+
+      - name: M1 acceptance tests
+        run: >
+          uv run pytest -v -m integration -rs
+          tests/integration/test_audit_log.py tests/integration/test_openbao_signer.py
+
   compose:
     name: Validate Docker Compose
     runs-on: ubuntu-latest
