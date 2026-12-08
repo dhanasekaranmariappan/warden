@@ -105,7 +105,7 @@ services:
     mem_limit: 256m
 
   mailpit:
-    image: axllent/mailpit:v1.21
+    image: axllent/mailpit:v1.34
     ports:
       - "127.0.0.1:8025:8025"   # inbox UI
     networks: [exec_net, obs_net]
