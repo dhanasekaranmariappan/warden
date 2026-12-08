@@ -13,7 +13,7 @@ jobs:
     name: Policy tests (OPA)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: open-policy-agent/setup-opa@v2
         with:
@@ -42,7 +42,7 @@ jobs:
     name: Lint + unit tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v6
       - run: uv sync
       - run: uv run ruff check .
@@ -54,6 +54,6 @@ jobs:
     name: Validate Docker Compose
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: cp .env.example .env
       - run: docker compose --env-file .env -f deploy/docker-compose.yml config --quiet
