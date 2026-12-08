@@ -49,7 +49,7 @@ services:
       start_period: 30s
 
   opa:
-    image: openpolicyagent/opa:1.0.0
+    image: openpolicyagent/opa:1.23.0
     # OPA 1.x listens on localhost by default, so bind to all interfaces inside the container.
     command: ["run", "--server", "--addr=0.0.0.0:8181", "--log-level=info", "/policies"]
     volumes:
