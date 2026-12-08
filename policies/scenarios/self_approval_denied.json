@@ -1,0 +1,67 @@
+{
+ "input": {
+  "principal": {
+   "user": {
+    "sub": "u-anita",
+    "username": "anita",
+    "roles": [
+     "analyst"
+    ]
+   },
+   "agent": {
+    "id": "finance-assistant",
+    "status": "active",
+    "risk_level": "medium",
+    "owner_sub": "u-sara",
+    "allowed_tools": [
+     "read_file",
+     "query_customers",
+     "send_email"
+    ]
+   },
+   "chain": [
+    {
+     "type": "user",
+     "id": "u-anita"
+    },
+    {
+     "type": "agent",
+     "id": "finance-assistant",
+     "status": "active",
+     "allowed_tools": [
+      "read_file",
+      "query_customers",
+      "send_email"
+     ]
+    }
+   ]
+  },
+  "action": {
+   "tool": "send_email",
+   "side_effect": "external",
+   "params": {},
+   "params_sha256": "abc"
+  },
+  "context": {
+   "data_classification": "personal",
+   "guardrails": {
+    "pii_entities": [],
+    "injection_score": 0.0
+   },
+   "recipient_domains": [
+    "example.org"
+   ],
+   "internal_domains": [
+    "warden.local"
+   ]
+  },
+  "approval": {
+   "approver_sub": "u-anita",
+   "approver_roles": [
+    "manager"
+   ],
+   "params_sha256": "abc"
+  }
+ },
+ "expected_effect": "deny"
+}

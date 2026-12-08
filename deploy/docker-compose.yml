@@ -1,0 +1,112 @@
+# Warden M0 infrastructure. Run from the repo root:  make up
+# Images are pinned; Dependabot opens PRs to update them.
+name: warden
+
+networks:
+  control_net: {}            # trusted: core services, policy, secrets, DB, identity
+  agent_net: {}              # untrusted agents reach only the gateway + token endpoint
+  exec_net:
+    internal: true           # tool-runner zone, no internet
+  obs_net: {}                # telemetry
+
+volumes:
+  pgdata: {}
+
+services:
+  postgres:
+    image: postgres:16.6
+    environment:
+      POSTGRES_DB: warden
+      POSTGRES_USER: warden
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me-dev}
+    volumes: [pgdata:/var/lib/postgresql/data]
+    ports: ["127.0.0.1:5432:5432"]
+    networks: [control_net]
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U warden -d warden"]
+      interval: 5s
+      retries: 20
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.0
+    command: ["start-dev", "--import-realm"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: ${KEYCLOAK_ADMIN:-admin}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:-change-me-dev}
+      KC_HEALTH_ENABLED: "true"
+      JAVA_OPTS_KC_HEAP: "-XX:MaxRAMPercentage=60"
+    volumes:
+      - ./keycloak/realm-warden.json:/opt/keycloak/data/import/realm-warden.json:ro
+    ports: ["127.0.0.1:8080:8080"]
+    networks: [control_net, agent_net]
+    mem_limit: 1g
+    healthcheck:
+      # The image has no curl, so talk HTTP over bash's /dev/tcp to the management port.
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /health/ready HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q '200 OK' <&3"]
+      interval: 10s
+      retries: 30
+      start_period: 30s
+
+  opa:
+    image: openpolicyagent/opa:1.0.0
+    # OPA 1.x listens on localhost by default, so bind to all interfaces inside the container.
+    command: ["run", "--server", "--addr=0.0.0.0:8181", "--log-level=info", "/policies"]
+    volumes:
+      - ../policies/warden:/policies:ro
+    ports: ["127.0.0.1:8181:8181"]
+    networks: [control_net]
+    mem_limit: 128m
+
+  openbao:
+    image: openbao/openbao:2.1.0
+    command: ["server", "-dev", "-dev-root-token-id=${OPENBAO_DEV_ROOT_TOKEN:-dev-root-token}", "-dev-listen-address=0.0.0.0:8200"]
+    cap_add: [IPC_LOCK]
+    ports: ["127.0.0.1:8200:8200"]
+    networks: [control_net]
+    mem_limit: 128m
+    healthcheck:
+      test: ["CMD", "bao", "status", "-address=http://127.0.0.1:8200"]
+      interval: 5s
+      retries: 20
+
+  openbao-init:
+    image: openbao/openbao:2.1.0
+    depends_on:
+      openbao: {condition: service_healthy}
+    entrypoint: ["/bin/sh", "/init.sh"]
+    environment:
+      BAO_ADDR: http://openbao:8200
+      BAO_TOKEN: ${OPENBAO_DEV_ROOT_TOKEN:-dev-root-token}
+      SIGNING_KEY: ${WARDEN_AUDIT_SIGNING_KEY:-audit-signing}
+    volumes:
+      - ./openbao/init.sh:/init.sh:ro
+    networks: [control_net]
+    restart: "no"
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.116.0
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./otel/collector.yaml:/etc/otelcol/config.yaml:ro
+    ports:
+      - "127.0.0.1:4317:4317"   # OTLP gRPC
+      - "127.0.0.1:4318:4318"   # OTLP HTTP
+    networks: [obs_net]
+    mem_limit: 192m
+    depends_on: [jaeger]
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.64.0
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports: ["127.0.0.1:16686:16686"]   # trace UI
+    networks: [obs_net]
+    mem_limit: 256m
+
+  mailpit:
+    image: axllent/mailpit:v1.21
+    ports:
+      - "127.0.0.1:8025:8025"   # inbox UI
+    networks: [exec_net, obs_net]
+    mem_limit: 64m

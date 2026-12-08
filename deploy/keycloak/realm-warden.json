@@ -1,0 +1,119 @@
+{
+  "realm": "warden",
+  "enabled": true,
+  "accessTokenLifespan": 300,
+  "roles": {
+    "realm": [
+      {"name": "analyst", "description": "Business user who asks agents to do work"},
+      {"name": "manager", "description": "Approves risky agent actions"},
+      {"name": "governance_admin", "description": "Registers agents, owns policies, uses the kill switch"},
+      {"name": "auditor", "description": "Read-only access to audit and reports"}
+    ]
+  },
+  "users": [
+    {
+      "username": "anita", "email": "anita@warden.local", "firstName": "Anita", "lastName": "Analyst",
+      "enabled": true, "emailVerified": true,
+      "credentials": [{"type": "password", "value": "change-me-dev", "temporary": false}],
+      "realmRoles": ["analyst"]
+    },
+    {
+      "username": "marko", "email": "marko@warden.local", "firstName": "Marko", "lastName": "Manager",
+      "enabled": true, "emailVerified": true,
+      "credentials": [{"type": "password", "value": "change-me-dev", "temporary": false}],
+      "realmRoles": ["manager"]
+    },
+    {
+      "username": "sara", "email": "sara@warden.local", "firstName": "Sara", "lastName": "Governance",
+      "enabled": true, "emailVerified": true,
+      "credentials": [{"type": "password", "value": "change-me-dev", "temporary": false}],
+      "realmRoles": ["governance_admin"]
+    },
+    {
+      "username": "olli", "email": "olli@warden.local", "firstName": "Olli", "lastName": "Auditor",
+      "enabled": true, "emailVerified": true,
+      "credentials": [{"type": "password", "value": "change-me-dev", "temporary": false}],
+      "realmRoles": ["auditor"]
+    }
+  ],
+  "clients": [
+    {
+      "clientId": "warden-core",
+      "name": "Warden core API (audience)",
+      "enabled": true,
+      "publicClient": false,
+      "bearerOnly": true
+    },
+    {
+      "clientId": "warden-console",
+      "name": "Warden console (browser, PKCE)",
+      "enabled": true,
+      "publicClient": true,
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": false,
+      "redirectUris": ["http://localhost:8000/*"],
+      "webOrigins": ["http://localhost:8000"],
+      "attributes": {"pkce.code.challenge.method": "S256"},
+      "protocolMappers": [
+        {
+          "name": "audience-warden-core",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {"included.client.audience": "warden-core", "access.token.claim": "true"}
+        }
+      ]
+    },
+    {
+      "clientId": "warden-dev-cli",
+      "name": "DEV ONLY: password grant for scripts and smoke tests",
+      "enabled": true,
+      "publicClient": true,
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": true,
+      "protocolMappers": [
+        {
+          "name": "audience-warden-core",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {"included.client.audience": "warden-core", "access.token.claim": "true"}
+        }
+      ]
+    },
+    {
+      "clientId": "agent-finance-assistant",
+      "name": "Agent identity: finance-assistant",
+      "enabled": true,
+      "publicClient": false,
+      "secret": "change-me-dev-finance",
+      "serviceAccountsEnabled": true,
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "protocolMappers": [
+        {
+          "name": "audience-warden-core",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {"included.client.audience": "warden-core", "access.token.claim": "true"}
+        }
+      ]
+    },
+    {
+      "clientId": "agent-research-assistant",
+      "name": "Agent identity: research-assistant",
+      "enabled": true,
+      "publicClient": false,
+      "secret": "change-me-dev-research",
+      "serviceAccountsEnabled": true,
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "protocolMappers": [
+        {
+          "name": "audience-warden-core",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {"included.client.audience": "warden-core", "access.token.claim": "true"}
+        }
+      ]
+    }
+  ]
+}

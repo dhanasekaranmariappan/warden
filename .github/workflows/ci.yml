@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  policy:
+    name: Policy tests (OPA)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: open-policy-agent/setup-opa@v2
+        with:
+          version: 1.0.0
+
+      - name: Check Rego compiles
+        run: opa check policies/warden
+
+      - name: Rego unit tests
+        run: opa test policies/warden -v
+
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Start OPA server with the policies
+        run: |
+          opa run --server --addr=127.0.0.1:8181 policies/warden &
+          for i in $(seq 1 20); do curl -sf http://127.0.0.1:8181/health && exit 0; sleep 1; done
+          echo "OPA did not start" && exit 1
+
+      - name: Scenario fixtures against the running OPA (release gate)
+        env:
+          OPA_URL: http://127.0.0.1:8181
+        run: uv run pytest -q -m integration
+
+  python:
+    name: Lint + unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run mypy
+      - run: uv run pytest -q
+
+  compose:
+    name: Validate Docker Compose
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cp .env.example .env
+      - run: docker compose --env-file .env -f deploy/docker-compose.yml config --quiet
