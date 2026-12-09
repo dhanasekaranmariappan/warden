@@ -18,7 +18,7 @@ from warden_common.hashing import params_sha256
 from warden_common.settings import Settings
 from warden_common.telemetry import setup_tracing
 
-from tool_runner.tools import NotImplementedTool, ToolError, Tools
+from tool_runner.tools import NotImplementedTool, ToolError, Tools, smtp_mailer
 
 tracer = trace.get_tracer("warden.tool_runner")
 ROOT = Path(__file__).resolve().parents[2]
@@ -32,9 +32,15 @@ class ExecuteBody(BaseModel):
 
 def create_app(secret: str | None = None, tools: Tools | None = None) -> FastAPI:
     setup_tracing("tool-runner")
-    secret = secret or Settings().tool_exec_secret
+    settings = Settings()
+    secret = secret or settings.tool_exec_secret
     data = Path(os.environ.get("WARDEN_SAMPLE_DATA", ROOT / "sample-data"))
-    tools = tools or Tools(data / "docs", data / "customers.sql")
+    tools = tools or Tools(
+        data / "docs",
+        data / "customers.sql",
+        mailer=smtp_mailer(settings.smtp_host, settings.smtp_port),
+        mail_from=settings.mail_from,
+    )
     app = FastAPI(title="Warden tool runner", version="0.2.0")
 
     @app.get("/healthz")
@@ -68,6 +74,8 @@ def create_app(secret: str | None = None, tools: Tools | None = None) -> FastAPI
                 raise HTTPException(501, str(exc)) from exc
             except ToolError as exc:
                 raise HTTPException(400, str(exc)) from exc
+            except OSError as exc:  # e.g. mail server unreachable
+                raise HTTPException(502, f"tool backend unavailable: {type(exc).__name__}") from exc
             return {"action_id": body.action_id, "result": result}
 
     return app

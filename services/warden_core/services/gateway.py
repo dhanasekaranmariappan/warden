@@ -1,12 +1,16 @@
-"""Action Gateway: the Policy Enforcement Point (ARCHITECTURE 3.1, 4.1).
+"""Action Gateway: the Policy Enforcement Point (ARCHITECTURE 3.1, 4.1, 4.2).
 
 propose():
   1. registry check (unknown / not active agent -> deny, OPA is NOT called)
   2. tool exists + JSON Schema validation of params
-  3. guardrails (findings only)
-  4. OPA decision           (unavailable -> deny, fail closed)
+  3. guardrails -> findings (unavailable -> deny, fail closed)
+  4. OPA decision (unavailable -> deny, fail closed)
   5. allow -> tool-runner with a per-execution token
-Every step is a span under one trace id, and every outcome is in the audit log.
+     require_approval -> pending action + 202; a human decides later (approve / reject)
+approve():
+  OPA says who may decide (can_decide_approval), then re-decides with the approval in
+  the input. The approved parameter hash is read back from the SIGNED audit log, so
+  editing the pending_actions table cannot swap the parameters after a human saw them.
 Raw parameters never go into the audit log: only their hash and their keys.
 """
 
@@ -16,18 +20,22 @@ import hashlib
 import json
 import uuid
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
 import jsonschema
+import psycopg
 from opentelemetry import propagate, trace
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 from warden_common import exec_token
 from warden_common.hashing import params_sha256
 from warden_common.telemetry import current_trace_id
 
 from warden_core.audit import AuditWriter
 from warden_core.auth import UserIdentity
-from warden_core.services.guardrails import Guardrails
+from warden_core.services.guardrails import Findings, Guardrails, GuardrailUnavailable
 from warden_core.services.policy import Decision, PolicyEngine, PolicyUnavailable
 from warden_core.services.registry import Agent, Registry
 
@@ -51,6 +59,8 @@ class Gateway:
         runner: httpx.Client,
         exec_secret: str,
         internal_domains: list[str],
+        dsn: str,
+        approval_ttl: timedelta = timedelta(minutes=30),
     ) -> None:
         self._registry = registry
         self._policy = policy
@@ -59,8 +69,12 @@ class Gateway:
         self._runner = runner
         self._exec_secret = exec_secret
         self._internal_domains = internal_domains
+        self._dsn = dsn
+        self._ttl = approval_ttl
 
-    # -- public -----------------------------------------------------------------------
+    # ==================================================================================
+    # propose
+    # ==================================================================================
 
     def propose(
         self, *, agent_client_id: str, user: UserIdentity, tool_name: str, params: dict[str, Any]
@@ -94,78 +108,273 @@ class Gateway:
             # 1. registry: decided here, before OPA, so a suspended agent can't even ask
             if agent is None or agent.status != "active":
                 reason = "agent is not registered" if agent is None else "agent is not active"
-                return self._deny(
-                    base, Decision("deny", [reason]), "registry", agent_id, user, span
-                )
+                return self._deny(base, Decision("deny", [reason]), "registry", agent_id, user)
 
             # 2. tool + schema
             tool = self._registry.tool(tool_name)
             if tool is None:
-                return self._deny(
-                    base, Decision("deny", ["unknown tool"]), "catalogue", agent_id, user, span
-                )
+                d = Decision("deny", ["unknown tool"])
+                return self._deny(base, d, "catalogue", agent_id, user)
             try:
                 jsonschema.validate(params, tool.params_schema)
             except jsonschema.ValidationError as exc:
                 d = Decision("deny", [f"parameters do not match the tool schema: {exc.message}"])
-                result = self._deny(base, d, "schema", agent_id, user, span)
+                result = self._deny(base, d, "schema", agent_id, user)
                 result.status_code = 422
                 return result
 
             # 3. guardrails
-            with tracer.start_as_current_span("gateway.guardrails"):
-                findings = self._guardrails.check(tool_name, params, tool.default_classification)
+            findings = self._findings(tool_name, params, tool.default_classification)
+            if findings is None:
+                d = Decision("deny", ["guardrails unavailable"])
+                return self._deny(base, d, "fail-closed", agent_id, user)
+            self._audit.append(
+                "GUARDRAIL_FINDINGS",
+                {"action_id": action_id, **findings.to_audit()},
+                trace_id=trace_id,
+                agent_id=agent_id,
+                actor_sub=user.sub,
+            )
 
             # 4. policy
             policy_input = self._policy_input(
-                action_id, trace_id, user, agent, tool_name, tool.side_effect, params, p_hash
+                base, user, agent, tool_name, tool.side_effect, params, p_hash, findings
             )
-            policy_input["context"] = {
-                "data_classification": findings.data_classification,
-                "guardrails": findings.to_policy(),
-                "recipient_domains": _recipient_domains(params),
-                "internal_domains": self._internal_domains,
-            }
-            with tracer.start_as_current_span("gateway.policy") as pspan:
-                try:
-                    decision = self._policy.decide(policy_input)
-                except PolicyUnavailable:
-                    decision = Decision("deny", ["policy engine unavailable"])
-                    pspan.set_attribute("warden.decision", "deny")
-                    return self._deny(base, decision, "fail-closed", agent_id, user, span)
-                pspan.set_attribute("warden.decision", decision.effect)
-
+            decision = self._decide(policy_input)
+            if decision is None:
+                d = Decision("deny", ["policy engine unavailable"])
+                return self._deny(base, d, "fail-closed", agent_id, user)
             self._audit_decision(base, decision, "opa", agent_id, user)
             span.set_attribute("warden.decision", decision.effect)
 
             if decision.effect == "deny":
                 return GatewayResult(403, {**base, "decision": decision.to_dict()})
             if decision.effect == "require_approval":
-                # The approval inbox arrives in M3; until then nothing runs.
-                return GatewayResult(
-                    202, {**base, "status": "pending_approval", "decision": decision.to_dict()}
+                return self._create_pending(
+                    base, user, agent, tool_name, params, p_hash, decision, findings
                 )
 
             # 5. execute
             return self._execute(base, tool_name, params, p_hash, agent_id, user)
 
-    # -- internals ----------------------------------------------------------------------
+    # ==================================================================================
+    # approvals
+    # ==================================================================================
+
+    def approve(self, approval_id: str, approver: UserIdentity) -> GatewayResult:
+        self.expire_due()
+        with tracer.start_as_current_span("gateway.approve") as span:
+            row = self._pending(approval_id)
+            if row is None:
+                return GatewayResult(404, {"detail": "no such approval"})
+            base = {
+                "action_id": str(row["action_id"]),
+                "trace_id": current_trace_id(),
+                "approval_id": approval_id,
+            }
+            if row["status"] != "pending":
+                return GatewayResult(409, {**base, "detail": f"approval is {row['status']}"})
+
+            agent = self._registry.agent(row["agent_id"])
+            requester = UserIdentity(**row["requester"])
+            if agent is None or agent.status != "active":
+                self._close(approval_id, "rejected", approver, "agent is no longer active")
+                d = Decision("deny", ["agent is no longer active"])
+                return self._deny(base, d, "registry", row["agent_id"], approver)
+
+            tool = self._registry.tool(row["tool"])
+            assert tool is not None
+            params: dict[str, Any] = row["params"]
+            findings = self._findings(row["tool"], params, tool.default_classification)
+            if findings is None:
+                d = Decision("deny", ["guardrails unavailable"])
+                return self._deny(base, d, "fail-closed", agent.id, approver)
+
+            approved_hash = self._requested_hash(approval_id)
+            current_hash = params_sha256(params)
+            policy_input = self._policy_input(
+                base,
+                requester,
+                agent,
+                row["tool"],
+                tool.side_effect,
+                params,
+                current_hash,
+                findings,
+            )
+            policy_input["approval"] = {
+                "approver_sub": approver.sub,
+                "approver_roles": approver.roles,
+                "params_sha256": approved_hash,
+            }
+
+            # Who may decide is policy too (approver != requester, required role).
+            if not self._policy.can_decide_approval(policy_input):
+                d = Decision("deny", ["you are not allowed to decide this approval"])
+                # The request stays pending for someone who may decide.
+                return self._deny(base, d, "approval-authority", agent.id, approver)
+
+            decision = self._decide(policy_input)
+            if decision is None:
+                d = Decision("deny", ["policy engine unavailable"])
+                return self._deny(base, d, "fail-closed", agent.id, approver)
+            self._audit_decision(base, decision, "opa", agent.id, approver)
+            span.set_attribute("warden.decision", decision.effect)
+
+            if decision.effect != "allow":
+                self._close(approval_id, "rejected", approver, "; ".join(decision.reasons))
+                return GatewayResult(403, {**base, "decision": decision.to_dict()})
+
+            self._audit.append(
+                "APPROVAL_GRANTED",
+                {
+                    "approval_id": approval_id,
+                    "action_id": base["action_id"],
+                    "params_sha256": approved_hash,
+                },
+                trace_id=row["trace_id"],
+                agent_id=agent.id,
+                actor_sub=approver.sub,
+            )
+            self._close(approval_id, "approved", approver, "approved")
+            result = self._execute(base, row["tool"], params, current_hash, agent.id, requester)
+            final = "executed" if result.status_code == 200 else "failed"
+            self._set(approval_id, status=final, result=result.body.get("result"))
+            return result
+
+    def reject(self, approval_id: str, approver: UserIdentity, note: str) -> GatewayResult:
+        self.expire_due()
+        row = self._pending(approval_id)
+        if row is None:
+            return GatewayResult(404, {"detail": "no such approval"})
+        base = {"action_id": str(row["action_id"]), "approval_id": approval_id}
+        if row["status"] != "pending":
+            return GatewayResult(409, {**base, "detail": f"approval is {row['status']}"})
+        agent = self._registry.agent(row["agent_id"])
+        tool = self._registry.tool(row["tool"])
+        if agent is None or tool is None:
+            return GatewayResult(409, {**base, "detail": "agent or tool no longer exists"})
+        probe = self._policy_input(
+            {**base, "trace_id": row["trace_id"]},
+            UserIdentity(**row["requester"]),
+            agent,
+            row["tool"],
+            tool.side_effect,
+            row["params"],
+            row["params_sha256"],
+            Findings(data_classification=tool.default_classification),
+        )
+        probe["approval"] = {
+            "approver_sub": approver.sub,
+            "approver_roles": approver.roles,
+            "params_sha256": "",
+        }
+        if not self._policy.can_decide_approval(probe):
+            return GatewayResult(
+                403, {**base, "detail": "you are not allowed to decide this approval"}
+            )
+        self._audit.append(
+            "APPROVAL_REJECTED",
+            {"approval_id": approval_id, "action_id": base["action_id"], "note_chars": len(note)},
+            trace_id=row["trace_id"],
+            agent_id=row["agent_id"],
+            actor_sub=approver.sub,
+        )
+        self._close(approval_id, "rejected", approver, note)
+        return GatewayResult(200, {**base, "status": "rejected"})
+
+    def expire_due(self) -> int:
+        """Pending actions past their TTL become 'expired' (= denied). Each one is audited."""
+        expired = 0
+        with psycopg.connect(self._dsn, row_factory=dict_row) as conn, conn.transaction():
+            rows = conn.execute(
+                "SELECT id, action_id, agent_id, trace_id FROM pending_actions "
+                "WHERE status = 'pending' AND expires_at <= now() FOR UPDATE SKIP LOCKED"
+            ).fetchall()
+            for r in rows:
+                self._audit.append(
+                    "APPROVAL_EXPIRED",
+                    {"approval_id": str(r["id"]), "action_id": str(r["action_id"])},
+                    trace_id=r["trace_id"],
+                    agent_id=r["agent_id"],
+                    actor_sub="system",
+                )
+                conn.execute(
+                    "UPDATE pending_actions SET status = 'expired', decided_at = now(), "
+                    "decided_by = 'system', decision_note = 'approval window expired' "
+                    "WHERE id = %s",
+                    (r["id"],),
+                )
+                expired += 1
+        return expired
+
+    def pending(self, status: str = "pending") -> list[dict[str, Any]]:
+        """Approval inbox. Parameter VALUES are shown to approvers here (they need them to
+        decide); they are never written to logs or the audit log."""
+        self.expire_due()
+        with psycopg.connect(self._dsn, row_factory=dict_row) as conn:
+            rows = conn.execute(
+                "SELECT id, action_id, agent_id, requester, tool, params, reasons, findings, "
+                "required_role, status, decided_by, decided_at, expires_at, trace_id, created_at "
+                "FROM pending_actions WHERE status = %s ORDER BY created_at DESC LIMIT 100",
+                (status,),
+            ).fetchall()
+        return [_jsonable(r) for r in rows]
+
+    def action_status(self, action_id: str, agent_client_id: str) -> GatewayResult:
+        """For an agent polling after a 202: only its own actions."""
+        self.expire_due()
+        try:
+            uuid.UUID(action_id)
+        except ValueError:
+            return GatewayResult(404, {"detail": "no such action"})
+        agent = self._registry.agent_by_client_id(agent_client_id)
+        with psycopg.connect(self._dsn, row_factory=dict_row) as conn:
+            row = conn.execute(
+                "SELECT id, action_id, agent_id, status, decision_note, result "
+                "FROM pending_actions WHERE action_id = %s",
+                (action_id,),
+            ).fetchone()
+        if row is None or agent is None or row["agent_id"] != agent.id:
+            return GatewayResult(404, {"detail": "no such action"})
+        return GatewayResult(200, _jsonable(row))
+
+    # ==================================================================================
+    # internals
+    # ==================================================================================
+
+    def _findings(self, tool: str, params: dict[str, Any], default: str) -> Findings | None:
+        with tracer.start_as_current_span("gateway.guardrails"):
+            try:
+                return self._guardrails.check(tool, params, default)
+            except GuardrailUnavailable:
+                return None
+
+    def _decide(self, policy_input: dict[str, Any]) -> Decision | None:
+        with tracer.start_as_current_span("gateway.policy") as pspan:
+            try:
+                decision = self._policy.decide(policy_input)
+            except PolicyUnavailable:
+                pspan.set_attribute("warden.decision", "deny")
+                return None
+            pspan.set_attribute("warden.decision", decision.effect)
+            return decision
 
     def _policy_input(
         self,
-        action_id: str,
-        trace_id: str,
+        base: dict[str, Any],
         user: UserIdentity,
         agent: Agent,
         tool: str,
         side_effect: str,
         params: dict[str, Any],
         p_hash: str,
+        findings: Findings,
     ) -> dict[str, Any]:
         agent_link = {"type": "agent", **agent.to_policy()}
         return {
-            "request_id": action_id,
-            "trace_id": trace_id,
+            "request_id": base["action_id"],
+            "trace_id": base.get("trace_id", ""),
             "principal": {
                 "user": user.to_policy(),
                 "agent": agent.to_policy(),
@@ -177,8 +386,115 @@ class Gateway:
                 "params": params,
                 "params_sha256": p_hash,
             },
+            "context": {
+                "data_classification": findings.data_classification,
+                "guardrails": findings.to_policy(),
+                "recipient_domains": _recipient_domains(params),
+                "internal_domains": self._internal_domains,
+            },
             "approval": None,
         }
+
+    def _create_pending(
+        self,
+        base: dict[str, Any],
+        user: UserIdentity,
+        agent: Agent,
+        tool: str,
+        params: dict[str, Any],
+        p_hash: str,
+        decision: Decision,
+        findings: Findings,
+    ) -> GatewayResult:
+        approval_id = str(uuid.uuid4())
+        expires_at = datetime.now(UTC) + self._ttl
+        chain = [{"type": "user", "id": user.sub}, {"type": "agent", "id": agent.id}]
+        # Audit first, with the parameter hash: this signed entry is what approval checks.
+        self._audit.append(
+            "APPROVAL_REQUESTED",
+            {
+                "approval_id": approval_id,
+                "action_id": base["action_id"],
+                "tool": tool,
+                "params_sha256": p_hash,
+                "required_role": decision.required_role,
+                "reasons": decision.reasons,
+                "expires_at": expires_at.isoformat(),
+            },
+            trace_id=base["trace_id"],
+            agent_id=agent.id,
+            actor_sub=user.sub,
+        )
+        requester = {"sub": user.sub, "username": user.username, "roles": user.roles}
+        with psycopg.connect(self._dsn) as conn:
+            conn.execute(
+                """INSERT INTO pending_actions (id, action_id, agent_id, requester_sub, requester,
+                       chain, tool, params, params_sha256, reasons, findings, required_role,
+                       status, expires_at, trace_id)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'pending',%s,%s)""",
+                (
+                    approval_id,
+                    base["action_id"],
+                    agent.id,
+                    user.sub,
+                    Jsonb(requester),
+                    Jsonb(chain),
+                    tool,
+                    Jsonb(params),
+                    p_hash,
+                    Jsonb(decision.reasons),
+                    Jsonb(findings.to_audit()),
+                    decision.required_role or "manager",
+                    expires_at,
+                    base["trace_id"],
+                ),
+            )
+        return GatewayResult(
+            202,
+            {
+                **base,
+                "status": "pending_approval",
+                "approval_id": approval_id,
+                "expires_at": expires_at.isoformat(),
+                "decision": decision.to_dict(),
+            },
+        )
+
+    def _requested_hash(self, approval_id: str) -> str:
+        """The parameter hash recorded in the signed APPROVAL_REQUESTED audit entry."""
+        with psycopg.connect(self._dsn) as conn:
+            row = conn.execute(
+                "SELECT payload->>'params_sha256' FROM audit_log "
+                "WHERE event_type = 'APPROVAL_REQUESTED' AND payload->>'approval_id' = %s "
+                "ORDER BY seq LIMIT 1",
+                (approval_id,),
+            ).fetchone()
+        return str(row[0]) if row and row[0] else ""
+
+    def _pending(self, approval_id: str) -> dict[str, Any] | None:
+        try:
+            uuid.UUID(approval_id)
+        except ValueError:
+            return None
+        with psycopg.connect(self._dsn, row_factory=dict_row) as conn:
+            return conn.execute(
+                "SELECT * FROM pending_actions WHERE id = %s", (approval_id,)
+            ).fetchone()
+
+    def _close(self, approval_id: str, status: str, by: UserIdentity, note: str) -> None:
+        with psycopg.connect(self._dsn) as conn:
+            conn.execute(
+                "UPDATE pending_actions SET status = %s, decided_by = %s, decided_at = now(), "
+                "decision_note = %s WHERE id = %s AND status = 'pending'",
+                (status, by.username, note[:500], approval_id),
+            )
+
+    def _set(self, approval_id: str, *, status: str, result: Any) -> None:
+        with psycopg.connect(self._dsn) as conn:
+            conn.execute(
+                "UPDATE pending_actions SET status = %s, result = %s WHERE id = %s",
+                (status, Jsonb(result), approval_id),
+            )
 
     def _audit_decision(
         self,
@@ -191,7 +507,7 @@ class Gateway:
         self._audit.append(
             "POLICY_DECISION",
             {"action_id": base["action_id"], "source": source, **decision.to_dict()},
-            trace_id=base["trace_id"],
+            trace_id=base.get("trace_id") or None,
             agent_id=agent_id,
             actor_sub=user.sub,
         )
@@ -203,9 +519,8 @@ class Gateway:
         source: str,
         agent_id: str | None,
         user: UserIdentity,
-        span: trace.Span,
     ) -> GatewayResult:
-        span.set_attribute("warden.decision", "deny")
+        trace.get_current_span().set_attribute("warden.decision", "deny")
         self._audit_decision(base, decision, source, agent_id, user)
         return GatewayResult(403, {**base, "decision": decision.to_dict()})
 
@@ -230,20 +545,18 @@ class Gateway:
                 headers=headers,
             )
         except httpx.HTTPError as exc:
-            return self._failed(
-                base, tool, f"tool runner unreachable: {type(exc).__name__}", agent_id, user
-            )
+            error = f"tool runner unreachable: {type(exc).__name__}"
+            return self._failed(base, tool, error, agent_id, user)
         if resp.status_code != 200:
-            return self._failed(
-                base, tool, f"tool runner returned {resp.status_code}", agent_id, user
-            )
+            error = f"tool runner returned {resp.status_code}"
+            return self._failed(base, tool, error, agent_id, user)
 
         result = resp.json().get("result")
         digest = hashlib.sha256(json.dumps(result, sort_keys=True).encode()).hexdigest()
         self._audit.append(
             "ACTION_EXECUTED",
             {"action_id": base["action_id"], "tool": tool, "result_sha256": digest},
-            trace_id=base["trace_id"],
+            trace_id=base.get("trace_id") or None,
             agent_id=agent_id,
             actor_sub=user.sub,
         )
@@ -257,7 +570,7 @@ class Gateway:
         self._audit.append(
             "ACTION_FAILED",
             {"action_id": base["action_id"], "tool": tool, "error": error},
-            trace_id=base["trace_id"],
+            trace_id=base.get("trace_id") or None,
             agent_id=agent_id,
             actor_sub=user.sub,
         )
@@ -269,3 +582,15 @@ def _recipient_domains(params: dict[str, Any]) -> list[str]:
     if not isinstance(to, list):
         return []
     return sorted({str(addr).rsplit("@", 1)[-1].lower() for addr in to if "@" in str(addr)})
+
+
+def _jsonable(row: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in row.items():
+        if isinstance(v, datetime):
+            out[k] = v.isoformat()
+        elif isinstance(v, uuid.UUID):
+            out[k] = str(v)
+        else:
+            out[k] = v
+    return out

@@ -117,6 +117,19 @@ approved if {
 }
 
 # ---------------------------------------------------------------------------
+# Who may decide (approve or reject) a pending action.
+# Query: POST /v1/data/warden/authz/can_decide_approval  (same input, approval filled in)
+# ---------------------------------------------------------------------------
+
+default can_decide_approval := false
+
+can_decide_approval if {
+	input.approval != null
+	input.approval.approver_sub != input.principal.user.sub
+	required_role in input.approval.approver_roles
+}
+
+# ---------------------------------------------------------------------------
 # Final decision (mutually exclusive branches)
 # ---------------------------------------------------------------------------
 

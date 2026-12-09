@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block content %}
+<div id="agents">
+<h1>Agents</h1>
+<p class="sub">Every agent has a named owner. Suspending one blocks its next action immediately.</p>
+<table>
+  <tr><th>Agent</th><th>Owner</th><th>Risk</th><th>Allowed tools</th><th>Status</th><th></th></tr>
+  {% for a in agents %}
+  <tr>
+    <td><strong>{{ a.display_name }}</strong><br><code>{{ a.id }}</code></td>
+    <td>{{ a.owner_sub }}</td>
+    <td>{{ a.risk_level }}</td>
+    <td>{% for t in a.allowed_tools %}<code>{{ t }}</code> {% endfor %}</td>
+    <td><span class="tag {{ a.status }}">{{ a.status }}</span></td>
+    <td>
+      {% if 'governance_admin' in user.roles %}
+        {% if a.status == 'active' %}
+          <button class="danger" hx-post="/console/agents/{{ a.id }}/suspended" hx-target="#agents" hx-select="#agents" hx-swap="outerHTML">Suspend</button>
+        {% elif a.status in ('suspended', 'draft') %}
+          <button class="primary" hx-post="/console/agents/{{ a.id }}/active" hx-target="#agents" hx-select="#agents" hx-swap="outerHTML">Activate</button>
+        {% endif %}
+      {% endif %}
+    </td>
+  </tr>
+  {% endfor %}
+</table>
+</div>
+{% endblock %}

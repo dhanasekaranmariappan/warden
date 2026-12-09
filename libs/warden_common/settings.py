@@ -19,6 +19,20 @@ class Settings(BaseSettings):
     tool_runner_url: str = "http://localhost:8090"
     tool_exec_secret: str = "change-me-dev-exec-secret-32-bytes-min"  # noqa: S105  (dev only)
     policy_version: str = "dev"
+    sample_data_dir: str = "sample-data"
+
+    # Console (browser login with Keycloak, Authorization Code + PKCE)
+    console_base_url: str = "http://localhost:8000"
+    console_client_id: str = "warden-console"
+    console_session_secret: str = "change-me-dev-console-session-secret"  # noqa: S105
+    oidc_browser_base: str = "http://localhost:8080/realms/warden"  # what the browser opens
+    oidc_internal_base: str = "http://localhost:8080/realms/warden"  # what warden-core calls
+    jaeger_ui_url: str = "http://localhost:16686"
+
+    # tool-runner -> Mailpit (dev SMTP sink)
+    smtp_host: str = "localhost"
+    smtp_port: int = 1025
+    mail_from: str = "warden-agents@warden.local"
 
     # Used by tools you run on your laptop (CLI, migrations, tests): localhost ports.
     warden_admin_db_url: str = "postgresql://warden:change-me-dev@localhost:5432/warden"

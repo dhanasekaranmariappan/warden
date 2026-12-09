@@ -88,7 +88,12 @@ class FakePolicy:
 
     def decide(self, policy_input: dict[str, Any]) -> Decision:
         self.calls += 1
-        return Decision(self.effect, ["fake"])
+        return Decision(
+            self.effect, ["fake"], "manager" if self.effect == "require_approval" else ""
+        )
+
+    def can_decide_approval(self, policy_input: dict[str, Any]) -> bool:
+        return True
 
 
 class CountingRunner(TestClient):
@@ -149,7 +154,12 @@ def test_allowed_action_runs_and_is_audited(db: PgDatabase) -> None:
     body = resp.json()
     assert body["result"]["count"] == 2
     events = [e for e, _ in audit_rows(db.app_dsn, body["trace_id"])]
-    assert events == ["ACTION_PROPOSED", "POLICY_DECISION", "ACTION_EXECUTED"]
+    assert events == [
+        "ACTION_PROPOSED",
+        "GUARDRAIL_FINDINGS",
+        "POLICY_DECISION",
+        "ACTION_EXECUTED",
+    ]
 
 
 def test_raw_params_never_reach_the_audit_log(db: PgDatabase) -> None:
@@ -207,8 +217,8 @@ def test_opa_down_means_deny_audited_and_nothing_runs(db: PgDatabase) -> None:
     assert resp.status_code == 403
     assert resp.json()["decision"]["reasons"] == ["policy engine unavailable"]
     rows = audit_rows(db.app_dsn, resp.json()["trace_id"])
-    assert [e for e, _ in rows] == ["ACTION_PROPOSED", "POLICY_DECISION"]
-    assert rows[1][1]["effect"] == "deny" and rows[1][1]["source"] == "fail-closed"
+    assert [e for e, _ in rows] == ["ACTION_PROPOSED", "GUARDRAIL_FINDINGS", "POLICY_DECISION"]
+    assert rows[2][1]["effect"] == "deny" and rows[2][1]["source"] == "fail-closed"
     assert CountingRunner.calls == 0
 
 
@@ -271,7 +281,7 @@ def test_one_trace_id_links_gateway_runner_and_audit(
     by_name = {s.name: format(s.context.trace_id, "032x") for s in spans.get_finished_spans()}
     for name in ("gateway.propose", "gateway.policy", "runner.execute"):
         assert by_name[name] == trace_id, name
-    assert len(audit_rows(db.app_dsn, trace_id)) == 3
+    assert len(audit_rows(db.app_dsn, trace_id)) == 4
 
 
 # -- control API -------------------------------------------------------------------------

@@ -10,7 +10,7 @@ Warden is an open, vendor-neutral control layer for AI agents. It gives every ag
 - a **kill switch** that blocks an agent everywhere within seconds;
 - **portability**: runs on a laptop with Docker Compose and moves to Kubernetes on any cloud or on-prem.
 
-> Status: **M2** (agent registry, Action Gateway, tool-runner) on top of M1 (tamper-evident audit log) and M0 (infrastructure, policies, CI). Implementation follows `docs/BUILD_PLAN.md`.
+> Status: **M3** (human approvals, PII and injection guardrails, e-mail tool, web console) on top of M2 (registry, Action Gateway), M1 (tamper-evident audit log) and M0. Implementation follows `docs/BUILD_PLAN.md`.
 
 ## Quick start (Ubuntu, Docker, uv)
 ```bash
@@ -25,8 +25,10 @@ make audit-demo    # write 20 signed events, then:
 make audit-verify  # recompute the hash chain and check every signature
 make gateway-test  # M2 checks: registry, fail-closed policy, exec tokens, one trace id end to end
 make gateway-demo  # allow, deny, suspend, deny, reactivate with real Keycloak tokens
+make approval-test # M3 checks: approvals, self-approval, tampered params, expiry, no raw PII
+make approval-demo # customer e-mail held until marko approves in the console
 ```
-UIs: Warden API http://localhost:8000/docs · Keycloak http://localhost:8080 · Jaeger http://localhost:16686 · Mailpit http://localhost:8025
+UIs: Console http://localhost:8000/console · API http://localhost:8000/docs · Keycloak http://localhost:8080 · Jaeger http://localhost:16686 · Mailpit http://localhost:8025
 
 Every push runs CI on GitHub: Rego tests, the 16 policy scenarios against a live OPA (the release gate), lint, type checks, unit tests and a Compose check. CodeQL and Dependabot cover security.
 

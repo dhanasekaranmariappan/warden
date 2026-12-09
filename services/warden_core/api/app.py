@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import timedelta
+from pathlib import Path
 from typing import Annotated, Any
 
 import httpx
@@ -10,13 +12,15 @@ import psycopg
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
+from starlette.middleware.sessions import SessionMiddleware
 from warden_common.settings import Settings
 from warden_common.telemetry import setup_tracing
 
 from warden_core.audit import AuditWriter, OpenBaoTransitSigner, Signer, SigningError
 from warden_core.auth import AuthError, TokenVerifier, UserIdentity, bearer
+from warden_core.console.routes import router as console_router
 from warden_core.services.gateway import Gateway
-from warden_core.services.guardrails import Guardrails, StubGuardrails
+from warden_core.services.guardrails import DefaultGuardrails, Guardrails
 from warden_core.services.policy import OpaClient, PolicyEngine
 from warden_core.services.registry import Agent, Registry, RegistryError
 
@@ -28,6 +32,10 @@ class Deps:
     verifier: TokenVerifier
     registry: Registry
     gateway: Gateway
+    settings: Settings
+    signer: Signer
+    dsn: str
+    oidc_http: httpx.Client
 
 
 def build_deps(
@@ -38,6 +46,7 @@ def build_deps(
     policy: PolicyEngine | None = None,
     guardrails: Guardrails | None = None,
     runner: httpx.Client | None = None,
+    oidc_http: httpx.Client | None = None,
 ) -> Deps:
     signer = signer or OpenBaoTransitSigner(
         settings.openbao_addr, settings.openbao_dev_root_token, settings.warden_audit_signing_key
@@ -47,18 +56,28 @@ def build_deps(
     gateway = Gateway(
         registry=registry,
         policy=policy or OpaClient(settings.opa_url, settings.opa_timeout_seconds),
-        guardrails=guardrails or StubGuardrails(),
+        guardrails=guardrails or DefaultGuardrails.from_sample_data(Path(settings.sample_data_dir)),
         audit=audit,
         runner=runner or httpx.Client(base_url=settings.tool_runner_url, timeout=10),
         exec_secret=settings.tool_exec_secret,
         internal_domains=settings.internal_domains,
+        dsn=settings.warden_app_db_url,
+        approval_ttl=timedelta(minutes=settings.approval_ttl_minutes),
     )
     verifier = verifier or TokenVerifier.from_jwks_url(
         issuer=settings.warden_oidc_issuer,
         audience=settings.warden_oidc_audience,
         jwks_url=settings.warden_oidc_jwks_url,
     )
-    return Deps(verifier=verifier, registry=registry, gateway=gateway)
+    return Deps(
+        verifier=verifier,
+        registry=registry,
+        gateway=gateway,
+        settings=settings,
+        signer=signer,
+        dsn=settings.warden_app_db_url,
+        oidc_http=oidc_http or httpx.Client(timeout=10),
+    )
 
 
 class ProposeBody(BaseModel):
@@ -75,6 +94,10 @@ class AgentBody(BaseModel):
     allowed_tools: list[str]
     keycloak_client_id: str
     status: str = "draft"
+
+
+class RejectBody(BaseModel):
+    note: str = Field(min_length=3, max_length=500)
 
 
 class TransitionBody(BaseModel):
@@ -102,10 +125,25 @@ def require_admin(
 AdminDep = Annotated[UserIdentity, Depends(require_admin)]
 
 
+def require_user(d: DepsDep, authorization: Annotated[str | None, Header()] = None) -> UserIdentity:
+    return d.verifier.user(bearer(authorization))
+
+
+UserDep = Annotated[UserIdentity, Depends(require_user)]
+
+
 def create_app(deps: Deps | None = None) -> FastAPI:
     setup_tracing("warden-core")
-    app = FastAPI(title="Warden core", version="0.2.0")
+    app = FastAPI(title="Warden core", version="0.3.0")
     app.state.deps = deps or build_deps(Settings())
+    app.add_middleware(
+        SessionMiddleware,
+        secret_key=app.state.deps.settings.console_session_secret,
+        session_cookie="warden_console",
+        same_site="lax",
+        max_age=8 * 3600,
+    )
+    app.include_router(console_router)
 
     @app.exception_handler(AuthError)
     def _auth_error(_: Request, exc: AuthError) -> JSONResponse:
@@ -140,6 +178,31 @@ def create_app(deps: Deps | None = None) -> FastAPI:
         result = d.gateway.propose(
             agent_client_id=client_id, user=user, tool_name=body.tool, params=body.params
         )
+        return JSONResponse(result.body, status_code=result.status_code)
+
+    @app.get("/v1/actions/{action_id}")
+    def action_status(
+        action_id: str, d: DepsDep, authorization: Annotated[str | None, Header()] = None
+    ) -> JSONResponse:
+        client_id = d.verifier.agent_client_id(bearer(authorization))
+        result = d.gateway.action_status(action_id, client_id)
+        return JSONResponse(result.body, status_code=result.status_code)
+
+    # -- Approvals (humans) -------------------------------------------------------------
+
+    @app.get("/v1/approvals")
+    def approvals(d: DepsDep, user: UserDep, status: str = "pending") -> list[dict[str, Any]]:
+        # Approvers see the parameter values they decide on; others see nothing.
+        return [a for a in d.gateway.pending(status) if a["required_role"] in user.roles]
+
+    @app.post("/v1/approvals/{approval_id}/approve")
+    def approve(approval_id: str, d: DepsDep, user: UserDep) -> JSONResponse:
+        result = d.gateway.approve(approval_id, user)
+        return JSONResponse(result.body, status_code=result.status_code)
+
+    @app.post("/v1/approvals/{approval_id}/reject")
+    def reject(approval_id: str, body: RejectBody, d: DepsDep, user: UserDep) -> JSONResponse:
+        result = d.gateway.reject(approval_id, user, body.note)
         return JSONResponse(result.body, status_code=result.status_code)
 
     # -- Control API (governance) -------------------------------------------------------

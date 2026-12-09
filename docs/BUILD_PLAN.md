@@ -52,7 +52,9 @@ Run locally: `make up && make gateway-test && make gateway-demo && make audit-ve
 - [x] A direct call to tool-runner without an exec token returns 401.
 - [x] One `trace_id` links the gateway spans, the runner span and every audit row.
 
-## M3: Approvals, guardrails and Console (day 9–13)
+## M3: Approvals, guardrails and Console (day 9–13) ✅ Done
+
+Run locally: `make up && make approval-test && make approval-demo` (approve as marko at http://localhost:8000/console).
 **Build**
 - `pending_actions` and the approval flow (ARCHITECTURE §4.2): approver ≠ requester, role check, params hash check, re-query of OPA with `approval`, TTL expiry job.
 - Guardrails: Presidio PII, injection heuristic and classifier, with a 500 ms budget, failing closed.
@@ -60,11 +62,12 @@ Run locally: `make up && make gateway-test && make gateway-demo && make audit-ve
 - Console (Jinja2 + HTMX, OIDC PKCE login): Agents, Approvals, Activity, Trace view, Audit verify.
 
 **Acceptance**
-- [ ] Every scenario fixture passes through the full gateway, including `require_approval`.
-- [ ] Self-approval is rejected, and a changed param after approval is rejected.
-- [ ] An expired approval is denied and audited as `APPROVAL_EXPIRED`.
-- [ ] No raw PII values appear in audit payloads, logs or span attributes (a test scans them for the seeded names and emails).
-- [ ] Manual check: marko approves in the Console and the email shows up in Mailpit.
+- [x] Every scenario fixture gives its expected effect through the gateway's policy client, and realistic requests through the full gateway cover allow, deny and require_approval, including the approval itself (`tests/integration/test_approvals.py`). Fixtures with delegation chains are replayed end to end in M4.
+- [x] Self-approval is rejected (the request stays pending for another manager), and parameters changed after the request are rejected, even when the database row and its hash column are both edited, because the approved hash is read from the signed audit log.
+- [x] An expired approval is denied and audited as `APPROVAL_EXPIRED`.
+- [x] No raw PII values appear in audit payloads, logs or span attributes (`test_no_raw_pii_in_audit_logs_or_spans`).
+- [ ] Manual check: marko approves in the Console and the email shows up in Mailpit (`make approval-demo`). Automated equivalent passes: `test_manager_approves_in_the_console_and_the_mail_goes_out`.
+- PII detection is pattern-based for now; see `docs/decisions/0001-pii-detection.md`.
 
 ## M4: Agents, model gateway and kill switch (day 14–18)
 **Build**

@@ -47,7 +47,7 @@ warden/
 ```
 
 ## Tech choices (don't change without an ADR in docs/decisions/)
-Python 3.12 · FastAPI · Pydantic v2 · SQLAlchemy 2 + Alembic · psycopg 3 · httpx · LangGraph · LiteLLM · Presidio · `rfc8785` (JCS) · OpenTelemetry SDK · pytest + testcontainers · ruff + mypy (strict in `libs/` and `warden_core/services/`) · uv for dependency management.
+Python 3.12 · FastAPI · Pydantic v2 · SQLAlchemy 2 + Alembic · psycopg 3 · httpx · LangGraph · LiteLLM · Presidio (later, see ADR 0001) · `rfc8785` (JCS) · OpenTelemetry SDK · pytest + testcontainers · ruff + mypy (strict in `libs/` and `warden_core/services/`) · uv for dependency management.
 
 ## Commands (keep the Makefile in sync)
 ```

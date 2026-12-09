@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Trace <span class="mono">{{ trace_id[:16] }}…</span></h1>
+<p class="sub">Every audited step of this request, in order. <a href="{{ jaeger }}/trace/{{ trace_id }}" target="_blank" rel="noopener">Open the timing view in Jaeger</a></p>
+<table>
+  <tr><th>#</th><th>Time (UTC)</th><th>Event</th><th>Agent</th><th>Actor</th><th>Decision</th></tr>
+  {% for r in rows %}
+  <tr>
+    <td class="mono">{{ r.seq }}</td>
+    <td class="mono">{{ r.ts.strftime('%H:%M:%S.%f')[:-3] }}</td>
+    <td>{{ r.event_type }}</td>
+    <td>{{ r.agent_id or '' }}</td>
+    <td>{{ r.actor_sub or '' }}</td>
+    <td>{% if r.effect %}<span class="tag {{ r.effect }}">{{ r.effect }}</span>{% endif %}</td>
+  </tr>
+  {% else %}
+  <tr><td colspan="6" class="empty">No audit entries for this trace.</td></tr>
+  {% endfor %}
+</table>
+{% endblock %}

@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Activity</h1>
+<p class="sub">The latest 100 entries of the signed audit log. Click a trace to see one request end to end.</p>
+<table>
+  <tr><th>#</th><th>Time (UTC)</th><th>Event</th><th>Agent</th><th>Actor</th><th>Tool</th><th>Decision</th><th>Trace</th></tr>
+  {% for r in rows %}
+  <tr>
+    <td class="mono">{{ r.seq }}</td>
+    <td class="mono">{{ r.ts.strftime('%Y-%m-%d %H:%M:%S') }}</td>
+    <td>{{ r.event_type }}</td>
+    <td>{{ r.agent_id or '' }}</td>
+    <td>{{ r.actor_sub or '' }}</td>
+    <td>{% if r.tool %}<code>{{ r.tool }}</code>{% endif %}</td>
+    <td>{% if r.effect %}<span class="tag {{ r.effect }}">{{ r.effect }}</span>{% endif %}</td>
+    <td>{% if r.trace_id %}<a class="mono" href="/console/trace/{{ r.trace_id }}">{{ r.trace_id[:10] }}…</a>{% endif %}</td>
+  </tr>
+  {% else %}
+  <tr><td colspan="8" class="empty">No activity yet.</td></tr>
+  {% endfor %}
+</table>
+{% endblock %}

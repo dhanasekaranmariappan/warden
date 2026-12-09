@@ -1,7 +1,7 @@
 COMPOSE := docker compose --env-file .env -f deploy/docker-compose.yml
 OPA_IMAGE := openpolicyagent/opa:1.0.0
 
-.PHONY: help check-uv install env up down logs ps test integration policy-test lint smoke migrate audit-demo audit-verify audit-test gateway-test gateway-demo
+.PHONY: help check-uv install env up down logs ps test integration policy-test lint smoke migrate audit-demo audit-verify audit-test gateway-test gateway-demo approval-test approval-demo
 
 help:            ## Show this help
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-14s %s\n", $$1, $$2}'
@@ -17,7 +17,7 @@ env:             ## Create .env from the example (dev values only)
 
 up: env          ## Start the local stack (builds warden-core + tool-runner)
 	$(COMPOSE) up -d --build
-	@echo "Warden API http://localhost:8000/docs | Keycloak http://localhost:8080 | OPA :8181 | Jaeger http://localhost:16686 | Mailpit http://localhost:8025"
+	@echo "Console http://localhost:8000/console | API /docs | Keycloak http://localhost:8080 | OPA :8181 | Jaeger http://localhost:16686 | Mailpit http://localhost:8025"
 
 down:            ## Stop the stack (keeps data)
 	$(COMPOSE) down
@@ -66,3 +66,11 @@ gateway-test: check-uv env ## M2 acceptance tests (Postgres + OPA from the runni
 
 gateway-demo: check-uv env ## M2 walkthrough: allow, deny, suspend, deny, reactivate
 	uv run --env-file .env python scripts/gateway_demo.py
+
+approval-test: check-uv env ## M3 acceptance tests: approvals, guardrails, console, no raw PII
+	WARDEN_TEST_ADMIN_DB_URL=postgresql://warden:$${POSTGRES_PASSWORD:-change-me-dev}@localhost:5432/postgres \
+	OPA_URL=http://localhost:8181 \
+	uv run --env-file .env pytest -q -m integration tests/integration/test_approvals.py tests/integration/test_console.py
+
+approval-demo: check-uv env ## M3 walkthrough: e-mail with customer data held until marko approves in the console
+	uv run --env-file .env python scripts/approval_demo.py

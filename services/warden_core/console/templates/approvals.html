@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Approvals</h1>
+<p class="sub">Agent actions waiting for a human decision. You see requests that need your role.</p>
+{% if items %}
+<table>
+  <tr><th>Requested</th><th>Agent · tool</th><th>What it wants to do</th><th>Why it needs approval</th><th></th></tr>
+  {% for a in items %}
+  <tr id="row-{{ a.id }}">
+    <td><span class="mono">{{ a.created_at[:16].replace('T', ' ') }}</span><br>by {{ a.requester.username }}</td>
+    <td>{{ a.agent_id }}<br><code>{{ a.tool }}</code></td>
+    <td>
+      {% if a.tool == 'send_email' %}
+        To: {{ a.params.to | join(', ') }}<br>Subject: {{ a.params.subject }}
+        <details><summary>Body</summary><pre>{{ a.params.body }}</pre></details>
+      {% else %}<pre>{{ a.params | tojson(indent=1) }}</pre>{% endif %}
+      <div class="sub">Detected: {{ a.findings.pii_entities | join(', ') or 'no personal data' }} · {{ a.findings.data_classification }}</div>
+    </td>
+    <td>{{ a.reasons | join('; ') }}<br><span class="sub">expires {{ a.expires_at[11:16] }} UTC</span></td>
+    <td>
+      <button class="primary" hx-post="/console/approvals/{{ a.id }}/approve" hx-target="#row-{{ a.id }}" hx-swap="outerHTML">Approve</button>
+      <button class="danger" hx-post="/console/approvals/{{ a.id }}/reject" hx-target="#row-{{ a.id }}" hx-swap="outerHTML">Reject</button>
+    </td>
+  </tr>
+  {% endfor %}
+</table>
+{% else %}
+<div class="empty">Nothing waiting for you.</div>
+{% endif %}
+{% endblock %}

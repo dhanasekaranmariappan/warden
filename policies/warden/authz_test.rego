@@ -146,3 +146,24 @@ test_read_only_by_auditor_allowed if {
 	})
 	authz.decision.effect == "allow" with input as inp
 }
+
+test_manager_can_decide_someone_elses_approval if {
+	inp := object.union(personal_external, {"approval": {
+		"approver_sub": "u-marko", "approver_roles": ["manager"], "params_sha256": "abc",
+	}})
+	authz.can_decide_approval with input as inp
+}
+
+test_requester_cannot_decide_own_approval if {
+	inp := object.union(personal_external, {"approval": {
+		"approver_sub": "u-anita", "approver_roles": ["manager"], "params_sha256": "abc",
+	}})
+	not authz.can_decide_approval with input as inp
+}
+
+test_auditor_cannot_decide_approvals if {
+	inp := object.union(personal_external, {"approval": {
+		"approver_sub": "u-olli", "approver_roles": ["auditor"], "params_sha256": "abc",
+	}})
+	not authz.can_decide_approval with input as inp
+}

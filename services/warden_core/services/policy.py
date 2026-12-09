@@ -8,6 +8,7 @@ from typing import Any, Protocol
 import httpx
 
 DECISION_PATH = "/v1/data/warden/authz/decision"
+CAN_DECIDE_PATH = "/v1/data/warden/authz/can_decide_approval"
 
 
 class PolicyUnavailable(Exception):
@@ -26,6 +27,8 @@ class Decision:
 
 class PolicyEngine(Protocol):
     def decide(self, policy_input: dict[str, Any]) -> Decision: ...
+
+    def can_decide_approval(self, policy_input: dict[str, Any]) -> bool: ...
 
 
 class OpaClient:
@@ -50,3 +53,12 @@ class OpaClient:
             reasons=[str(r) for r in result.get("reasons", [])],
             required_role=str(result.get("required_role", "")),
         )
+
+    def can_decide_approval(self, policy_input: dict[str, Any]) -> bool:
+        """May this person approve or reject this pending action? Unavailable -> False."""
+        try:
+            resp = self._client.post(CAN_DECIDE_PATH, json={"input": policy_input})
+            resp.raise_for_status()
+            return resp.json().get("result") is True
+        except (httpx.HTTPError, ValueError):
+            return False

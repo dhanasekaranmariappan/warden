@@ -1,0 +1,7 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Audit log</h1>
+<p class="sub">Recompute the whole hash chain and check every signature. Any edited, deleted or forged entry is reported with its position.</p>
+<button class="primary" hx-post="/console/audit/verify" hx-target="#result">Verify the audit log</button>
+<div id="result"></div>
+{% endblock %}
