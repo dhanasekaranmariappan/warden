@@ -165,6 +165,10 @@ def demo(args: argparse.Namespace) -> int:
         raise DemoFailed(f"agent task failed: {task['error']}{hint}")
     tools = [e["tool"] for e in task["events"]]
     expect("query_customers" in tools, f"the model did not query customers (did: {tools})")
+    expect(
+        any(e["tool"] == "query_customers" and e["status"] == "executed" for e in task["events"]),
+        "query_customers was never executed",
+    )
     ok("query_customers was allowed (read only, analyst)")
 
     step("2", "the e-mail is held for a manager; the agent's graph is paused")

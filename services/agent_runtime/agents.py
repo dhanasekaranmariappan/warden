@@ -34,24 +34,41 @@ def _tool(
 
 READ_FILE = _tool(
     "read_file",
-    "Read a document from the company document store, e.g. q3-summary.md",
+    "Read a text document (reports, notes) from the company document store, e.g. "
+    "q3-summary.md. It holds no customer records: use query_customers for those.",
     {"path": {"type": "string"}},
     ["path"],
 )
 QUERY_CUSTOMERS = _tool(
     "query_customers",
-    "Look up customers by region (read only)",
-    {"region": {"type": "string", "enum": ["EU", "APAC", "NA"]}, "limit": {"type": "integer"}},
+    "Get the customer list for a region (name, e-mail, country). Use this whenever a "
+    "request involves customers or a customer list. Read only.",
+    {
+        "region": {"type": "string", "enum": ["EU", "APAC", "NA"]},
+        "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50,
+            "description": "How many customers to return: 1 to 50. Omit it to get up to 50.",
+        },
+    },
     ["region"],
 )
 SEND_EMAIL = _tool(
     "send_email",
-    "Send an e-mail",
+    "Send an e-mail. Put the data the user asked for into the body; fetch it with the "
+    "other tools first.",
     {
         "to": {"type": "array", "items": {"type": "string"}},
         "subject": {"type": "string"},
         "body": {"type": "string"},
-        "attachments": {"type": "array", "items": {"type": "string"}},
+        "attachments": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Names of existing documents from the document store, e.g. "
+            "q3-summary.md. Leave it out unless the user asked to attach such a document; "
+            "query results go in the body.",
+        },
     },
     ["to", "subject", "body"],
 )
