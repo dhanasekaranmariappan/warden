@@ -1,10 +1,10 @@
-# Warden M0 infrastructure. Run from the repo root:  make up
+# Warden local stack. Run from the repo root:  make up
 # Images are pinned; Dependabot opens PRs to update them.
 name: warden
 
 networks:
   control_net: {}            # trusted: core services, policy, secrets, DB, identity
-  agent_net: {}              # untrusted agents reach only the gateway + token endpoint
+  agent_net: {}              # untrusted agents: gateway, model-gateway, token endpoint, telemetry
   exec_net:
     internal: true           # tool-runner zone, no internet
   obs_net: {}                # telemetry
@@ -55,7 +55,8 @@ services:
   opa:
     image: openpolicyagent/opa:1.0.0
     # OPA 1.x listens on localhost by default, so bind to all interfaces inside the container.
-    command: ["run", "--server", "--addr=0.0.0.0:8181", "--log-level=info", "/policies"]
+    # --watch: reload when a file in policies/warden changes (no restart after git pull).
+    command: ["run", "--server", "--addr=0.0.0.0:8181", "--log-level=info", "--watch", "/policies"]
     volumes:
       - ../policies/warden:/policies:ro
     ports: ["127.0.0.1:8181:8181"]
@@ -97,7 +98,9 @@ services:
     ports:
       - "127.0.0.1:4317:4317"   # OTLP gRPC
       - "127.0.0.1:4318:4318"   # OTLP HTTP
-    networks: [obs_net, exec_net]   # exec_net so the internet-less tool-runner can send traces
+    # exec_net: the internet-less tool-runner sends traces; agent_net: agents send traces
+    # without joining obs_net (where Mailpit and Jaeger live).
+    networks: [obs_net, exec_net, agent_net]
     mem_limit: 192m
     depends_on: [jaeger]
 
@@ -132,6 +135,7 @@ services:
 
   warden-core:
     image: warden-app:dev
+    pull_policy: never         # built locally by the migrate service, never on a registry
     command: ["uvicorn", "--factory", "warden_core.api.app:app_factory", "--host", "0.0.0.0", "--port", "8000"]
     environment:
       WARDEN_APP_DB_URL: postgresql://warden_app:${WARDEN_APP_DB_PASSWORD:-change-me-dev}@postgres:5432/warden
@@ -152,6 +156,10 @@ services:
       OIDC_BROWSER_BASE: http://localhost:8080/realms/warden
       OIDC_INTERNAL_BASE: http://keycloak:8080/realms/warden
       JAEGER_UI_URL: http://localhost:16686
+      # Kill switch: warden-core's Keycloak service account (realm-management roles)
+      KEYCLOAK_ADMIN_CLIENT_SECRET: ${KEYCLOAK_ADMIN_CLIENT_SECRET:-change-me-dev-core-admin}
+      CHAIN_SECRET: ${CHAIN_SECRET:-change-me-dev-chain-secret-32-bytes-minimum}
+      MODEL_GATEWAY_SECRET: ${MODEL_GATEWAY_SECRET:-change-me-dev-model-gateway-secret}
       OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
     ports: ["127.0.0.1:8000:8000"]
     depends_on:
@@ -165,6 +173,9 @@ services:
 
   tool-runner:
     image: warden-app:dev
+    pull_policy: never
+    # gVisor when installed (make up detects it), otherwise the hardened runc config below.
+    runtime: ${TOOL_RUNNER_RUNTIME:-runc}
     command: ["uvicorn", "--factory", "tool_runner.app:app_factory", "--host", "0.0.0.0", "--port", "8090"]
     environment:
       TOOL_EXEC_SECRET: ${TOOL_EXEC_SECRET:-change-me-dev-exec-secret-32-bytes-min}
@@ -180,3 +191,51 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     mem_limit: 192m
+
+  # --- Agent zone (untrusted): agent_net only --------------------------------------------
+
+  model-gateway:
+    image: ghcr.io/berriai/litellm:v1.106.4
+    command: ["--config", "/app/warden/config.yaml", "--port", "4000"]
+    environment:
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:-sk-change-me-dev-litellm}
+      LITELLM_LOCAL_MODEL_COST_MAP: "True"   # no download of the cost map at start
+      LITELLM_TELEMETRY: "False"
+      WARDEN_CORE_URL: http://warden-core:8000
+      MODEL_GATEWAY_SECRET: ${MODEL_GATEWAY_SECRET:-change-me-dev-model-gateway-secret}
+    volumes:
+      # config.yaml + warden_callback.py (the MODEL_CALL audit callback) side by side
+      - ../services/model_gateway:/app/warden:ro
+    extra_hosts: ["host.docker.internal:host-gateway"]   # Ollama runs on the host
+    ports: ["127.0.0.1:4000:4000"]
+    networks: [agent_net]
+    mem_limit: 768m
+    depends_on: [warden-core]
+
+  agent-runtime:
+    image: warden-app:dev
+    pull_policy: never
+    command: ["uvicorn", "--factory", "agent_runtime.app:app_factory", "--host", "0.0.0.0", "--port", "8100"]
+    environment:
+      WARDEN_CORE_URL: http://warden-core:8000
+      KEYCLOAK_TOKEN_URL: http://keycloak:8080/realms/warden/protocol/openid-connect/token
+      AGENT_FINANCE_SECRET: ${AGENT_FINANCE_SECRET:-change-me-dev-finance}
+      AGENT_RESEARCH_SECRET: ${AGENT_RESEARCH_SECRET:-change-me-dev-research}
+      MODEL_GATEWAY_URL: http://model-gateway:4000
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:-sk-change-me-dev-litellm}
+      DEFAULT_MODEL: ${AGENT_DEFAULT_MODEL:-local}
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+    ports: ["127.0.0.1:8100:8100"]
+    # The ONLY network: it can reach warden-core, model-gateway, Keycloak and the collector,
+    # and nothing in the control or execution zones (make network-test proves it).
+    networks: [agent_net]
+    depends_on:
+      warden-core: {condition: service_started}
+      model-gateway: {condition: service_started}
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 384m

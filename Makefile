@@ -1,7 +1,11 @@
 COMPOSE := docker compose --env-file .env -f deploy/docker-compose.yml
 OPA_IMAGE := openpolicyagent/opa:1.0.0
 
-.PHONY: help check-uv install env up down logs ps test integration policy-test lint smoke migrate audit-demo audit-verify audit-test gateway-test gateway-demo approval-test approval-demo
+MODEL ?= local
+# gVisor if Docker has the runsc runtime, else the hardened runc config (ARCHITECTURE 3.4)
+RUNSC := $(shell docker info --format '{{json .Runtimes}}' 2>/dev/null | grep -q '"runsc"' && echo runsc)
+
+.PHONY: help check-uv install env up down logs ps test integration policy-test lint smoke migrate audit-demo audit-verify audit-test gateway-test gateway-demo approval-test approval-demo agent-test network-test demo e2e gvisor-check
 
 help:            ## Show this help
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-14s %s\n", $$1, $$2}'
@@ -15,9 +19,14 @@ install: check-uv ## Create the project's virtual environment (.venv) with all d
 env:             ## Create .env from the example (dev values only)
 	@test -f .env || cp .env.example .env
 
-up: env          ## Start the local stack (builds warden-core + tool-runner)
-	$(COMPOSE) up -d --build
-	@echo "Console http://localhost:8000/console | API /docs | Keycloak http://localhost:8080 | OPA :8181 | Jaeger http://localhost:16686 | Mailpit http://localhost:8025"
+up: env gvisor-check ## Start the local stack (builds the warden-app image first)
+	$(COMPOSE) build migrate
+	TOOL_RUNNER_RUNTIME=$(or $(RUNSC),runc) $(COMPOSE) up -d
+	@echo "Console http://localhost:8000/console | API /docs | Agents http://localhost:8100/docs | Keycloak http://localhost:8080 | Jaeger http://localhost:16686 | Mailpit http://localhost:8025"
+
+gvisor-check:    ## Say whether tool-runner will run under gVisor
+	@if [ -n "$(RUNSC)" ]; then echo "gVisor (runsc) found: tool-runner runs in a gVisor sandbox"; \
+	else echo "WARNING: gVisor (runsc) is not installed; tool-runner uses the hardened runc config. See docs/gvisor.md"; fi
 
 down:            ## Stop the stack (keeps data)
 	$(COMPOSE) down
@@ -74,3 +83,19 @@ approval-test: check-uv env ## M3 acceptance tests: approvals, guardrails, conso
 
 approval-demo: check-uv env ## M3 walkthrough: e-mail with customer data held until marko approves in the console
 	uv run --env-file .env python scripts/approval_demo.py
+
+agent-test: check-uv env ## M4 acceptance tests: agents, kill switch, delegation, model calls
+	WARDEN_TEST_ADMIN_DB_URL=postgresql://warden:$${POSTGRES_PASSWORD:-change-me-dev}@localhost:5432/postgres \
+	WARDEN_TEST_OPENBAO_ADDR=http://localhost:8200 \
+	OPA_URL=http://localhost:8181 \
+	uv run --env-file .env pytest -q -m integration tests/integration/test_agents.py \
+	  tests/integration/test_killswitch.py tests/integration/test_delegation.py tests/integration/test_model_calls.py
+
+network-test:    ## M4: from inside agent-runtime, Postgres/OPA/OpenBao/tool-runner must be unreachable
+	$(COMPOSE) exec -T agent-runtime python -m agent_runtime.netcheck
+
+demo: check-uv env ## ARCHITECTURE 10 end to end (MODEL=local uses Ollama; MODEL=scripted needs no GPU)
+	uv run --env-file .env python scripts/demo.py --model $(MODEL)
+
+e2e: check-uv env ## The demo as a test: scripted model, auto-approve, fails on any deviation
+	uv run --env-file .env python scripts/demo.py --model scripted --auto-approve

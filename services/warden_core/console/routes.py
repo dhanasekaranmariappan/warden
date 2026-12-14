@@ -186,14 +186,17 @@ def agent_transition(request: Request, agent_id: str, to: str) -> Response:
         return user
     if not _csrf_ok(request) or "governance_admin" not in user.roles:
         return HTMLResponse("Request refused.", 403)
+    from warden_core.services.killswitch import IdentityUnavailable
     from warden_core.services.registry import RegistryError
 
     try:
-        _deps(request).registry.transition(
+        _deps(request).killswitch.transition(
             agent_id, to, actor_sub=user.username, reason="changed in console"
         )
     except RegistryError as exc:
         return HTMLResponse(str(exc), 409)
+    except IdentityUnavailable as exc:
+        return HTMLResponse(str(exc), 502)
     return _render(request, "agents.html", user, agents=_deps(request).registry.agents())
 
 

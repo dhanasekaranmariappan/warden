@@ -34,4 +34,11 @@ umask 077
 bao read -field=backup "transit/backup/${SIGNING_KEY}" > "${BACKUP}.tmp"
 mv "${BACKUP}.tmp" "$BACKUP"
 
-echo "OpenBao ready: transit key '${SIGNING_KEY}' (ed25519) ${state}"
+# One token role per agent (named after its Keycloak client). Secrets issued for an agent
+# are tokens created from its role, so the kill switch can revoke all of them at once with
+# sys/leases/revoke-prefix/auth/token/create/<client id> (ARCHITECTURE 4.3).
+for role in agent-finance-assistant agent-research-assistant; do
+  bao write "auth/token/roles/${role}" orphan=true token_ttl=15m token_max_ttl=1h >/dev/null
+done
+
+echo "OpenBao ready: transit key '${SIGNING_KEY}' (ed25519) ${state}, agent token roles"

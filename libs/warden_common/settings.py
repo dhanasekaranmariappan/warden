@@ -43,6 +43,16 @@ class Settings(BaseSettings):
     openbao_dev_root_token: str = "dev-root-token"  # noqa: S105  (dev-only default)
     warden_audit_signing_key: str = "audit-signing"
 
+    # Kill switch: warden-core's own Keycloak service account (realm-management roles)
+    keycloak_admin_client_id: str = "warden-core-admin"
+    keycloak_admin_client_secret: str = "change-me-dev-core-admin"  # noqa: S105  (dev only)
+
+    # Delegation grants (X-Warden-Chain), signed by warden-core
+    chain_secret: str = "change-me-dev-chain-secret-32-bytes-minimum"  # noqa: S105  (dev only)
+
+    # model-gateway -> warden-core MODEL_CALL events
+    model_gateway_secret: str = "change-me-dev-model-gateway-secret"  # noqa: S105  (dev only)
+
     approval_ttl_minutes: int = 30
     internal_email_domains: str = "warden.local"
 

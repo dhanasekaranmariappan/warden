@@ -2,3 +2,4 @@
 docs/q3-summary.md: internal
 docs/travel-policy.md: public
 customers: personal
+docs/vendor-note.md: internal

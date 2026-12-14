@@ -34,6 +34,11 @@
       "enabled": true, "emailVerified": true,
       "credentials": [{"type": "password", "value": "change-me-dev", "temporary": false}],
       "realmRoles": ["auditor"]
+    },
+    {
+      "username": "service-account-warden-core-admin", "enabled": true,
+      "serviceAccountClientId": "warden-core-admin",
+      "clientRoles": {"realm-management": ["view-clients", "manage-clients", "view-users", "manage-users"]}
     }
   ],
   "clients": [
@@ -114,6 +119,16 @@
           "config": {"included.client.audience": "warden-core", "access.token.claim": "true"}
         }
       ]
+    },
+    {
+      "clientId": "warden-core-admin",
+      "name": "warden-core kill switch: disables agent clients and ends their sessions",
+      "enabled": true,
+      "publicClient": false,
+      "secret": "change-me-dev-core-admin",
+      "serviceAccountsEnabled": true,
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": false
     }
   ]
 }
