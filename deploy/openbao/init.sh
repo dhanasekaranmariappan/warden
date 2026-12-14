@@ -1,14 +1,37 @@
 #!/bin/sh
-# One-shot setup for the dev OpenBao: enable the transit engine and create the
-# Ed25519 key that signs audit-log entries (docs/ARCHITECTURE.md section 5.1).
+# One-shot setup for the dev OpenBao: enable the transit engine and make sure
+# the Ed25519 key that signs audit-log entries exists (docs/ARCHITECTURE.md
+# section 5.1).
+#
+# OpenBao runs in dev mode, which keeps everything in memory, while the audit
+# log lives on the persistent pgdata volume. Without the backup below, every
+# restart created a brand-new key and all earlier audit rows failed signature
+# verification. So the key is backed up to the openbao-keys volume the first
+# time it is created and restored from there on every later start.
+# DEV ONLY: the backup holds the private key in plaintext. Production uses
+# OpenBao with persistent storage and auto-unseal instead (ARCHITECTURE 3.6).
 set -eu
+
+BACKUP="/keys/${SIGNING_KEY}.backup"
 
 if ! bao secrets list -format=json | grep -q '"transit/"'; then
   bao secrets enable transit
 fi
 
-if ! bao read "transit/keys/${SIGNING_KEY}" >/dev/null 2>&1; then
-  bao write -f "transit/keys/${SIGNING_KEY}" type=ed25519
+if bao read "transit/keys/${SIGNING_KEY}" >/dev/null 2>&1; then
+  state="already loaded"
+elif [ -s "$BACKUP" ]; then
+  bao write "transit/restore/${SIGNING_KEY}" backup=@"$BACKUP" >/dev/null
+  state="restored from backup"
+else
+  bao write -f "transit/keys/${SIGNING_KEY}" type=ed25519 >/dev/null
+  state="created"
 fi
+bao write "transit/keys/${SIGNING_KEY}/config" exportable=true allow_plaintext_backup=true >/dev/null
 
-echo "OpenBao ready: transit key '${SIGNING_KEY}' (ed25519)"
+# Refresh the backup every run so it also covers later key rotations.
+umask 077
+bao read -field=backup "transit/backup/${SIGNING_KEY}" > "${BACKUP}.tmp"
+mv "${BACKUP}.tmp" "$BACKUP"
+
+echo "OpenBao ready: transit key '${SIGNING_KEY}' (ed25519) ${state}"

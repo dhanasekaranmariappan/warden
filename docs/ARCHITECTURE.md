@@ -116,7 +116,7 @@ One deployable with two routers. They can be split later.
 |---|---|---|
 | Keycloak | `quay.io/keycloak/keycloak` (dev mode, realm import) | OIDC identity for users and agents |
 | OPA | `openpolicyagent/opa` | Policy Decision Point, loads `policies/` as a bundle |
-| OpenBao | `openbao/openbao` (dev mode) | Transit engine for Ed25519 audit signing; KV for tool secrets |
+| OpenBao | `openbao/openbao` (dev mode) | Transit engine for Ed25519 audit signing; KV for tool secrets. Dev mode is in-memory, so `deploy/openbao/init.sh` backs the signing key up to the `openbao-keys` volume and restores it on start; otherwise every restart would make audit rows already in Postgres unverifiable. Dev only: production uses persistent storage with auto-unseal. |
 | Postgres 16 | `postgres:16` | Registry, approvals, audit log |
 | OTel Collector | `otel/opentelemetry-collector-contrib` | Receives OTLP and exports to Jaeger |
 | Jaeger | `jaegertracing/all-in-one` | Trace UI |
