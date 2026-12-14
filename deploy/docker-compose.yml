@@ -91,7 +91,7 @@ services:
     restart: "no"
 
   otel-collector:
-    image: otel/opentelemetry-collector-contrib:0.117.0   # 0.116.0 ships a dynamically linked binary on scratch and cannot start
+    image: otel/opentelemetry-collector-contrib:0.167.0   # 0.116.0 ships a dynamically linked binary on scratch and cannot start
     command: ["--config=/etc/otelcol/config.yaml"]
     volumes:
       - ./otel/collector.yaml:/etc/otelcol/config.yaml:ro
