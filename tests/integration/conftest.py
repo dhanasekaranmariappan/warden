@@ -8,11 +8,13 @@ fresh database, migrated with Alembic, and dropped afterwards.
 from __future__ import annotations
 
 import os
+import time
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
+import httpx
 import psycopg
 import pytest
 from alembic import command
@@ -53,3 +55,43 @@ def db() -> Iterator[PgDatabase]:
     finally:
         with psycopg.connect(ADMIN_URL, autocommit=True) as conn:
             conn.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+
+
+class FakeKeycloak:
+    """Records calls. `delay` simulates a slow or hanging Keycloak."""
+
+    def __init__(self, delay: float = 0.0, fail: bool = False) -> None:
+        self.delay, self.fail = delay, fail
+        self.calls: list[tuple[str, bool]] = []
+
+    def set_client_enabled(self, client_id: str, enabled: bool) -> str:
+        time.sleep(self.delay)
+        if self.fail:
+            raise httpx.ConnectError("keycloak down")
+        self.calls.append((client_id, enabled))
+        return "enabled" if enabled else "disabled, sessions logged out"
+
+
+class FakeBao:
+    def __init__(self) -> None:
+        self.revoked: list[str] = []
+
+    def revoke(self, client_id: str) -> str:
+        self.revoked.append(client_id)
+        return "tokens revoked"
+
+
+@pytest.fixture(autouse=True)
+def _never_touch_the_real_keycloak(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Integration tests run next to the dev stack. A suspend through the real
+    KeycloakAdmin would disable the agent clients in the developer's Keycloak and leave
+    them disabled, so every test must pass FakeKeycloak (build_deps(identity_admin=...))."""
+    from warden_core.services.killswitch import KeycloakAdmin
+
+    def refuse(self: object, client_id: str, enabled: bool) -> str:
+        raise AssertionError(
+            f"test reached the real Keycloak admin API ({client_id} enabled={enabled}); "
+            "pass identity_admin=FakeKeycloak() to build_deps"
+        )
+
+    monkeypatch.setattr(KeycloakAdmin, "set_client_enabled", refuse)

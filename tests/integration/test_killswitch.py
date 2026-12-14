@@ -20,7 +20,7 @@ from warden_core.api.app import build_deps, create_app
 from warden_core.auth import TokenVerifier
 from warden_core.services.killswitch import OpenBaoTokenRevoker
 
-from .conftest import PgDatabase
+from .conftest import FakeBao, FakeKeycloak, PgDatabase
 from .test_gateway import (
     ANITA,
     FINANCE,
@@ -39,30 +39,6 @@ pytestmark = pytest.mark.integration
 BAO_ADDR = os.environ.get("WARDEN_TEST_OPENBAO_ADDR")
 BAO_TOKEN = os.environ.get("OPENBAO_DEV_ROOT_TOKEN", "dev-root-token")
 READ = {"path": "q3-summary.md"}
-
-
-class FakeKeycloak:
-    """Records calls. `delay` simulates a slow or hanging Keycloak."""
-
-    def __init__(self, delay: float = 0.0, fail: bool = False) -> None:
-        self.delay, self.fail = delay, fail
-        self.calls: list[tuple[str, bool]] = []
-
-    def set_client_enabled(self, client_id: str, enabled: bool) -> str:
-        time.sleep(self.delay)
-        if self.fail:
-            raise httpx.ConnectError("keycloak down")
-        self.calls.append((client_id, enabled))
-        return "enabled" if enabled else "disabled, sessions logged out"
-
-
-class FakeBao:
-    def __init__(self) -> None:
-        self.revoked: list[str] = []
-
-    def revoke(self, client_id: str) -> str:
-        self.revoked.append(client_id)
-        return "tokens revoked"
 
 
 def make(

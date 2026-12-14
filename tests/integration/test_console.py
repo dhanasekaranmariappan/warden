@@ -19,7 +19,7 @@ from warden_core.api.app import build_deps, create_app
 from warden_core.auth import TokenVerifier
 from warden_core.services.policy import OpaClient
 
-from .conftest import PgDatabase
+from .conftest import FakeBao, FakeKeycloak, PgDatabase
 from .test_approvals import EMAIL_TO_PARTNER, ROOT, Outbox, needs_opa
 from .test_gateway import (
     ISSUER,
@@ -58,6 +58,8 @@ def make(db: PgDatabase, token_endpoint: Any = None) -> tuple[TestClient, Outbox
         oidc_http=httpx.Client(transport=httpx.MockTransport(token_endpoint))
         if token_endpoint
         else None,
+        identity_admin=FakeKeycloak(),
+        secret_revoker=FakeBao(),
     )
     return TestClient(create_app(deps), follow_redirects=False), outbox
 

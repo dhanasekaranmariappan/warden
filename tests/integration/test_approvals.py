@@ -23,7 +23,7 @@ from warden_core.auth import TokenVerifier
 from warden_core.services.guardrails import GuardrailUnavailable
 from warden_core.services.policy import OpaClient
 
-from .conftest import PgDatabase
+from .conftest import FakeBao, FakeKeycloak, PgDatabase
 from .test_gateway import (
     ISSUER,
     OPA_URL,
@@ -76,6 +76,8 @@ def make(db: PgDatabase, policy: Any = None, guardrails: Any = None) -> tuple[Te
         policy=policy or OpaClient(OPA_URL or "http://127.0.0.1:9"),
         guardrails=guardrails,
         runner=runner,
+        identity_admin=FakeKeycloak(),
+        secret_revoker=FakeBao(),
     )
     return TestClient(create_app(deps)), outbox
 

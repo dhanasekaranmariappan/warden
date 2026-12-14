@@ -31,7 +31,7 @@ from warden_core.audit import LocalEd25519Signer, verify_chain
 from warden_core.auth import TokenVerifier
 from warden_core.services.policy import Decision, OpaClient
 
-from .conftest import PgDatabase
+from .conftest import FakeBao, FakeKeycloak, PgDatabase
 
 pytestmark = pytest.mark.integration
 
@@ -114,6 +114,8 @@ def make_client(db: PgDatabase, policy: Any) -> TestClient:
         verifier=TokenVerifier(issuer=ISSUER, audience="warden-core", keys=_StaticKeys()),
         policy=policy,
         runner=runner,
+        identity_admin=FakeKeycloak(),
+        secret_revoker=FakeBao(),
     )
     return TestClient(create_app(deps))
 
