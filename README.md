@@ -41,14 +41,6 @@ Every push runs CI on GitHub: Rego tests, the 16 policy scenarios against a live
 | `policies/warden/authz.rego` | Starter authorization policy |
 | `policies/scenarios/` | 16 policy scenarios (input → expected decision) |
 
-## Building with Claude Code
-```bash
-cd warden
-claude
-# then, for example:
-# "Read CLAUDE.md, docs/ARCHITECTURE.md and docs/BUILD_PLAN.md. Start milestone M0.
-#  Restate its acceptance checks, build it, and run the checks."
-```
 
 ## Requirements
 Ubuntu 22.04+ (or WSL2), Docker + Compose v2, Python 3.12, `uv`, Ollama, about 8 GB of free RAM. An NVIDIA GPU is optional and recommended for local models.
