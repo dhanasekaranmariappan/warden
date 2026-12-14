@@ -376,6 +376,7 @@ Networks:
 - `obs_net`: otel-collector, jaeger, warden-core and Mailpit (its inbox UI is published from here, because ports cannot be published from the internal `exec_net`). Agent-zone services are deliberately not on it.
 
 Ollama runs on the host. model-gateway reaches it through `host.docker.internal:11434`, using `extra_hosts: ["host.docker.internal:host-gateway"]`.
+On Linux the Ollama service listens on 127.0.0.1 only by default, which containers cannot reach (model-gateway then returns 500, "Cannot connect to host host.docker.internal:11434"). Set `OLLAMA_HOST=0.0.0.0:11434` in a systemd override and allow port 11434 only from the Docker subnets (README, Prerequisites).
 
 **Memory budget (target under 6 GB RAM, excluding Ollama):**
 

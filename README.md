@@ -49,5 +49,16 @@ Every push runs CI on GitHub: Rego tests, the 16 policy scenarios against a live
 ## Requirements
 Ubuntu 22.04+ (or WSL2), Docker + Compose v2, Python 3.12, `uv`, Ollama, about 8 GB of free RAM. An NVIDIA GPU is optional and recommended for local models.
 
+On Linux, Ollama must listen beyond 127.0.0.1 so model-gateway can reach it from Docker, and the firewall should keep it off your LAN:
+
+```
+sudo systemctl edit ollama        # add the two lines below, save
+#   [Service]
+#   Environment="OLLAMA_HOST=0.0.0.0:11434"
+sudo systemctl restart ollama
+sudo ufw allow from 172.16.0.0/12 to any port 11434 proto tcp   # Docker networks only
+sudo ufw deny 11434/tcp
+```
+
 ## Licence
 To be decided: Apache-2.0 (widest adoption) or AGPL-3.0 (protects an open-core business). Get legal advice before choosing.
