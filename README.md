@@ -10,7 +10,7 @@ Warden is an open, vendor-neutral control layer for AI agents. It gives every ag
 - a **kill switch** that blocks an agent everywhere within seconds;
 - **portability**: runs on a laptop with Docker Compose and moves to Kubernetes on any cloud or on-prem.
 
-> Status: **M3** (human approvals, PII and injection guardrails, e-mail tool, web console) on top of M2 (registry, Action Gateway), M1 (tamper-evident audit log) and M0. Implementation follows `docs/BUILD_PLAN.md`.
+> Status: **M4** (LangGraph agents, LiteLLM model gateway, kill switch, delegation chains, gVisor-ready tool-runner) on top of M3 (approvals, guardrails, console), M2 (registry, Action Gateway), M1 (tamper-evident audit log) and M0. Implementation follows `docs/BUILD_PLAN.md`.
 
 ## Quick start (Ubuntu, Docker, uv)
 ```bash
@@ -27,6 +27,10 @@ make gateway-test  # M2 checks: registry, fail-closed policy, exec tokens, one t
 make gateway-demo  # allow, deny, suspend, deny, reactivate with real Keycloak tokens
 make approval-test # M3 checks: approvals, self-approval, tampered params, expiry, no raw PII
 make approval-demo # customer e-mail held until marko approves in the console
+make agent-test    # M4 checks: agents, prompt injection, kill switch < 5 s, delegation, model calls
+make network-test  # M4: agent-runtime cannot reach Postgres, OPA, OpenBao or tool-runner
+make demo          # ARCHITECTURE 10 end to end; first: ollama pull qwen2.5:7b-instruct (or MODEL=scripted)
+make e2e           # the same demo as a pass/fail test
 ```
 UIs: Console http://localhost:8000/console · API http://localhost:8000/docs · Keycloak http://localhost:8080 · Jaeger http://localhost:16686 · Mailpit http://localhost:8025
 

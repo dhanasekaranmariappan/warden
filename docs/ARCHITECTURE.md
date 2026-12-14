@@ -96,15 +96,19 @@ One deployable with two routers. They can be split later.
 - On `202 pending`, the graph pauses (LangGraph interrupt/checkpoint) and resumes when the approval webhook fires or when it polls `/v1/actions/{id}`.
 - All LLM calls go through model-gateway, never directly to a provider.
 
+**As built in M4.** `services/agent_runtime/`: a FastAPI service (`POST /v1/tasks`, `GET /v1/tasks/{id}`, port 8100) that runs each task as one LangGraph thread: `model → act → (wait) → model`. `act` proposes every tool call through `WardenToolClient`; a 202 sends the graph to `wait`, which calls LangGraph `interrupt()`. The runner polls `GET /v1/actions/{id}` with the agent's own token and resumes the graph with `Command(resume=…)` once a human decided (or the action expired). `act` and `wait` are separate nodes so a resume never proposes the same action twice. The model loop is capped at 8 turns. The user's token is forwarded, not trusted: the gateway validates it on every proposal. Agents send W3C `traceparent`, and warden-core joins that trace, so the agent task, the gateway's decisions and the execution share one trace id (trace ids correlate; they prove nothing). A unit test fails if `agent_runtime` imports `warden_core`, `tool_runner` or any database driver. Tests use a scripted model (`ScriptedChatModel`, `DemoChatModel`); `make demo MODEL=scripted` uses the latter when no GPU is available.
+
 ### 3.3 model-gateway (LiteLLM proxy)
 - One OpenAI-compatible endpoint. It routes to Ollama locally (default `qwen2.5:7b-instruct`, Q4, about 5 GB VRAM) or to cloud APIs (for example Claude) when a key is set.
 - A LiteLLM callback sends **metadata** (model, token counts, latency, prompt SHA-256, agent id, trace id) to warden-core's `/v1/audit/model-calls`. By default it stores hashes, not full prompts. Full prompt capture is an opt-in setting per agent.
+
+**As built in M4.** `services/model_gateway/config.yaml` (models `local` = Ollama `qwen2.5:7b-instruct`, `local-small` = `llama3.2:3b`, `cloud` = Anthropic, only with a key) and `warden_callback.py`, mounted side by side into the pinned LiteLLM image. Agents pass `metadata.warden_agent_id` and `metadata.warden_trace_id` in the request body. The callback posts to `/v1/audit/model-calls` with the `X-Warden-Model-Gateway-Key` shared secret; the endpoint's schema forbids unknown fields, so no prompt or completion text can reach the audit log. The model-gateway sits in the untrusted zone, so the reported agent id is stored as `reported_agent_id` with `agent_registered`, and the row's `agent_id` is set only for a registered agent. Sending is best effort and never blocks a model call; tool calls are gated by the gateway regardless. Per-agent prompt capture is not built yet.
 
 ### 3.4 tool-runner (Python, FastAPI)
 - Runs the tool implementations: `send_email` (to Mailpit), `read_file` (from a sample-docs volume), `query_customers` (read-only SQL on a sample DB), `http_get` (allow-listed domains only).
 - Accepts calls **only** from warden-core, using mTLS or a short-lived signed token minted per execution with `action_id`, `tool` and `exp` ≤ 60 s.
 - Container hardening: read-only root filesystem, a non-root user, `cap_drop: [ALL]`, `no-new-privileges`, memory and CPU limits, and an internal network with an egress allow-list.
-- Milestone 4 adds the **gVisor** runtime (`runtime: runsc`). Later, Firecracker micro-VMs per execution.
+- Milestone 4 adds the **gVisor** runtime (`runtime: runsc`). Later, Firecracker micro-VMs per execution. As built: `make up` sets `TOOL_RUNNER_RUNTIME=runsc` when `docker info` lists that runtime and otherwise prints a warning and keeps the hardened runc config (`docs/gvisor.md`).
 
 ### 3.5 Console UI
 - Server-rendered with FastAPI, Jinja2 and HTMX, served by warden-core at `/console`. No separate JS build.
@@ -167,9 +171,24 @@ sequenceDiagram
 
 **Target:** the agent is blocked within 5 seconds, measured in a test.
 
+**As built in M4** (`services/warden_core/services/killswitch.py`, `POST /v1/agents/{id}/suspend`, also used by the admin transition endpoint and the console).
+- Step 1 happens first and alone blocks the agent: the gateway denies on registry status before calling OPA. Steps 2 to 4 are best effort. If Keycloak or OpenBao is down the agent is still blocked, and the failure is recorded for a human to follow up.
+- Keycloak: warden-core's `warden-core-admin` service account (realm-management `manage-clients`, `manage-users`) sets the client's `enabled` to false and logs out its service-account user. A token the agent already holds stays valid until it expires (5 min), but the gateway denies it.
+- OpenBao: each agent has a token role named after its Keycloak client (`deploy/openbao/init.sh`). Secrets issued for an agent are tokens from that role, and `sys/leases/revoke-prefix/auth/token/create/<client id>` revokes all of them. In the MVP agents hold no OpenBao secrets yet, so this step has nothing to revoke until tools get per-agent credentials.
+- Pending actions of the agent are expired (`APPROVAL_EXPIRED`, note "agent suspended"). A task waiting on one resumes with a denial.
+- `AGENT_CREDENTIALS_REVOKED` records `blocked_after_ms` and the outcome of each step.
+- Reactivation re-enables the Keycloak client first. If that fails, the agent stays suspended (502).
+- Measured in `test_suspend_to_block_is_under_five_seconds_even_with_a_hanging_keycloak`: about 0.2 s while Keycloak takes 3 s to answer.
+
 ### 4.4 Delegation chain (agent → agent)
 - Agent B is called by agent A on behalf of user U. B's proposal carries `chain = [U, A, B]`, built from the OAuth `act` claim (RFC 8693 token exchange in Keycloak), or in the MVP from a signed `X-Warden-Chain` header that warden-core verifies.
 - Policy can require that **every** agent in the chain is active and allowed to use the tool, and caps the chain depth (default 3).
+
+**As built in M4** (`services/warden_core/services/delegation.py`).
+1. Agent A calls `POST /v1/delegations {to_agent: B}` with its own token and U's token, plus its own `X-Warden-Chain` if A was itself delegated to. warden-core checks that A and B are registered and active, audits `DELEGATION_GRANTED`, and returns a chain token. The token is HS256-signed with `CHAIN_SECRET` and lives at most 5 minutes. It carries `sub` (U), `to` (B) and `chain` (`[user U, agent A, …]`, ids only).
+2. B sends it as `X-Warden-Chain` on its proposals. The gateway checks the signature, the expiry, that B is the caller and that U is the user, then builds the policy chain `[U, A, B]`. Every agent link carries its **current** registry status and allow-list.
+3. An invalid chain is denied before OPA (audited with source `delegation`). `ACTION_PROPOSED` and `pending_actions.chain` record the chain, and an approval is re-decided with the same chain.
+- Because the policy requires every agent in the chain to be allowed the tool, delegation can never give B's powers to A: research-assistant asking finance-assistant to query customers is denied. Suspending A also stops work it delegated.
 
 ### 4.5 Audit verification
 `GET /v1/audit/verify?from=&to=` (also available as the CLI `warden audit verify`) recomputes every hash and checks every signature. It reports the first broken link. Demo: edit a row by hand in Postgres and watch verification fail.
@@ -293,7 +312,7 @@ The starter policy is in `policies/warden/authz.rego`, with tests in `policies/w
 Decision precedence: **deny > require_approval > allow**. A valid approval turns `require_approval` into `allow` but can never override a deny (for example, restricted data leaving the organisation).
 
 ### 5.4 Audit event types
-`AGENT_REGISTERED`, `AGENT_UPDATED`, `AGENT_SUSPENDED`, `AGENT_REACTIVATED`, `ACTION_PROPOSED`, `GUARDRAIL_FINDINGS`, `POLICY_DECISION`, `APPROVAL_REQUESTED`, `APPROVAL_GRANTED`, `APPROVAL_REJECTED`, `APPROVAL_EXPIRED`, `ACTION_EXECUTED`, `ACTION_FAILED`, `MODEL_CALL`, `POLICY_BUNDLE_LOADED`, `CHECKPOINT`.
+`AGENT_REGISTERED`, `AGENT_UPDATED`, `AGENT_SUSPENDED`, `AGENT_REACTIVATED`, `AGENT_CREDENTIALS_REVOKED` (M4: outcome of the kill switch's revocation steps), `DELEGATION_GRANTED` (M4: an agent handed work to another agent), `ACTION_PROPOSED`, `GUARDRAIL_FINDINGS`, `POLICY_DECISION`, `APPROVAL_REQUESTED`, `APPROVAL_GRANTED`, `APPROVAL_REJECTED`, `APPROVAL_EXPIRED`, `ACTION_EXECUTED`, `ACTION_FAILED`, `MODEL_CALL`, `POLICY_BUNDLE_LOADED`, `CHECKPOINT`.
 
 ### 5.5 Action Gateway API (agent-facing)
 | Method and path | Purpose | Responses |
@@ -312,6 +331,8 @@ Full OpenAPI is generated by FastAPI at `/docs`. Keep handlers thin and put the 
 **Approvals (as built in M3).** `GET /v1/approvals` lists pending actions to people who hold the required role (they see the parameter values they decide on). `POST /v1/approvals/{id}/approve` first asks OPA `can_decide_approval` (approver is not the requester and has the required role), then re-runs guardrails and asks OPA for a decision with the approval in the input. The approved parameter hash comes from the signed `APPROVAL_REQUESTED` audit entry, not from `pending_actions`, so editing that table cannot swap parameters. `POST /v1/approvals/{id}/reject` needs the same authority. Agents poll `GET /v1/actions/{action_id}` for their own actions. Pending parameters are stored in `pending_actions` (database only, never the audit log). Expiry runs before every approval read or write.
 
 **Console.** `/console` (Jinja2 + HTMX) logs in with Authorization Code + PKCE against the `warden-console` client. The access token is kept in a signed session cookie and re-validated on every page. State-changing requests need the session's CSRF token. Pages: Approvals, Agents (suspend/activate for governance_admin), Activity, Trace, Audit verify. Open to managers, governance admins and auditors.
+
+**Added in M4.** `POST /v1/delegations` (agent; section 4.4), `POST /v1/agents/{id}/suspend` (governance_admin; section 4.3), `POST /v1/audit/model-calls` (model-gateway key; section 3.3), and the optional `X-Warden-Chain` header on `/v1/actions/propose`. `POST /v1/admin/agents/{id}/transition` now goes through the kill switch and adds `steps` to its answer. After an approval, the execution is audited on the trace of the original request, so one trace holds proposal, hold, approval and execution.
 
 **Audit payloads for actions** hold the tool name, `params_sha256` and the parameter *keys*, never the parameter values (they can contain personal data). Results are stored as `result_sha256`.
 
@@ -350,9 +371,9 @@ Guardrails **inform** policy and never decide on their own.
 ## 9. Deployment: laptop (Docker Compose)
 Networks:
 - `control_net`: warden-core, opa, postgres, openbao, keycloak.
-- `agent_net`: agent-runtime, model-gateway, warden-core (gateway port only), keycloak (token endpoint).
+- `agent_net`: agent-runtime, model-gateway, warden-core, keycloak (token endpoint), otel-collector (so agents can send traces without joining `obs_net`). agent-runtime is on **no other network**; `make network-test` runs `agent_runtime.netcheck` inside it and fails if Postgres, OPA, OpenBao, tool-runner or Mailpit can be reached.
 - `exec_net` (internal): warden-core, tool-runner, mailpit, sample-db.
-- `obs_net`: every service plus otel-collector and jaeger.
+- `obs_net`: otel-collector, jaeger, warden-core and Mailpit (its inbox UI is published from here, because ports cannot be published from the internal `exec_net`). Agent-zone services are deliberately not on it.
 
 Ollama runs on the host. model-gateway reaches it through `host.docker.internal:11434`, using `extra_hosts: ["host.docker.internal:host-gateway"]`.
 
@@ -364,8 +385,12 @@ Ollama runs on the host. model-gateway reaches it through `host.docker.internal:
 | Postgres | 200 MB |
 | OPA, OpenBao, Mailpit | 200 MB total |
 | OTel Collector + Jaeger | 400 MB |
-| warden-core, agent-runtime, tool-runner, model-gateway | 4 × 200 MB |
+| warden-core, tool-runner | 2 × 200 MB |
+| agent-runtime (LangGraph) | 384 MB limit |
+| model-gateway (LiteLLM proxy) | 768 MB limit |
 | Guardrails (pattern-based, inside warden-core; Presidio + spaCy later adds about 500 MB) | under 20 MB |
+
+As of M4 the `mem_limit` values in `docker-compose.yml` add up to about 3.6 GB (ceilings, not usage), inside the 6 GB budget.
 
 Local LLM: `qwen2.5:7b-instruct` (Q4_K_M) fits in 6 GB of VRAM. If it's tight, fall back to `llama3.2:3b`. For hard reasoning, set a cloud API key in model-gateway.
 
@@ -388,7 +413,7 @@ The same request from anita with `to: colleague@warden.local` is allowed without
 
 ## 11. Security requirements (checklist)
 - [ ] Fail closed on every dependency error.
-- [ ] Agents can't reach Postgres, OPA, OpenBao or tool-runner (network test).
+- [ ] Agents can't reach Postgres, OPA, OpenBao or tool-runner (network test: `make network-test`, M4).
 - [ ] tool-runner rejects any call without a valid, unexpired execution token bound to `action_id`.
 - [ ] Approver ≠ requester, the approver has the required role, and the params hash is unchanged.
 - [ ] No secrets or raw PII in logs, spans or audit payloads (a test scans them).

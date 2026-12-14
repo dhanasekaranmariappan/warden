@@ -35,6 +35,7 @@ from warden_common.telemetry import current_trace_id
 
 from warden_core.audit import AuditWriter
 from warden_core.auth import UserIdentity
+from warden_core.services.delegation import ChainError, ChainSigner
 from warden_core.services.guardrails import Findings, Guardrails, GuardrailUnavailable
 from warden_core.services.policy import Decision, PolicyEngine, PolicyUnavailable
 from warden_core.services.registry import Agent, Registry
@@ -61,6 +62,7 @@ class Gateway:
         internal_domains: list[str],
         dsn: str,
         approval_ttl: timedelta = timedelta(minutes=30),
+        chains: ChainSigner | None = None,
     ) -> None:
         self._registry = registry
         self._policy = policy
@@ -71,13 +73,20 @@ class Gateway:
         self._internal_domains = internal_domains
         self._dsn = dsn
         self._ttl = approval_ttl
+        self._chains = chains
 
     # ==================================================================================
     # propose
     # ==================================================================================
 
     def propose(
-        self, *, agent_client_id: str, user: UserIdentity, tool_name: str, params: dict[str, Any]
+        self,
+        *,
+        agent_client_id: str,
+        user: UserIdentity,
+        tool_name: str,
+        params: dict[str, Any],
+        delegation: str | None = None,
     ) -> GatewayResult:
         with tracer.start_as_current_span("gateway.propose") as span:
             action_id = str(uuid.uuid4())
@@ -91,15 +100,31 @@ class Gateway:
             if agent_id:
                 span.set_attribute("warden.agent_id", agent_id)
 
+            # Delegation: the signed chain of who asked this agent (None = the user directly)
+            prefix: list[dict[str, str]] = [{"type": "user", "id": user.sub}]
+            chain_error = None
+            if delegation:
+                try:
+                    if self._chains is None:
+                        raise ChainError("delegation is not enabled")
+                    prefix = self._chains.verify(
+                        delegation, caller_agent_id=agent_id or "", user_sub=user.sub
+                    )
+                except ChainError as exc:
+                    chain_error = str(exc)
+
+            proposed: dict[str, Any] = {
+                "action_id": action_id,
+                "tool": tool_name,
+                "params_sha256": p_hash,
+                "param_keys": sorted(params),
+                "agent_client_id": agent_client_id,
+            }
+            if delegation:
+                proposed["chain"] = [link["id"] for link in prefix[1:]] + [agent_id]
             self._audit.append(
                 "ACTION_PROPOSED",
-                {
-                    "action_id": action_id,
-                    "tool": tool_name,
-                    "params_sha256": p_hash,
-                    "param_keys": sorted(params),
-                    "agent_client_id": agent_client_id,
-                },
+                proposed,
                 trace_id=trace_id,
                 agent_id=agent_id,
                 actor_sub=user.sub,
@@ -109,6 +134,9 @@ class Gateway:
             if agent is None or agent.status != "active":
                 reason = "agent is not registered" if agent is None else "agent is not active"
                 return self._deny(base, Decision("deny", [reason]), "registry", agent_id, user)
+            if chain_error:
+                d = Decision("deny", [chain_error])
+                return self._deny(base, d, "delegation", agent_id, user)
 
             # 2. tool + schema
             tool = self._registry.tool(tool_name)
@@ -138,7 +166,7 @@ class Gateway:
 
             # 4. policy
             policy_input = self._policy_input(
-                base, user, agent, tool_name, tool.side_effect, params, p_hash, findings
+                base, user, agent, tool_name, tool.side_effect, params, p_hash, findings, prefix
             )
             decision = self._decide(policy_input)
             if decision is None:
@@ -151,7 +179,7 @@ class Gateway:
                 return GatewayResult(403, {**base, "decision": decision.to_dict()})
             if decision.effect == "require_approval":
                 return self._create_pending(
-                    base, user, agent, tool_name, params, p_hash, decision, findings
+                    base, user, agent, tool_name, params, p_hash, decision, findings, prefix
                 )
 
             # 5. execute
@@ -167,9 +195,11 @@ class Gateway:
             row = self._pending(approval_id)
             if row is None:
                 return GatewayResult(404, {"detail": "no such approval"})
+            # Everything about this action stays on the trace of the original request,
+            # so one trace shows proposal, hold, approval and execution end to end.
             base = {
                 "action_id": str(row["action_id"]),
-                "trace_id": current_trace_id(),
+                "trace_id": row["trace_id"],
                 "approval_id": approval_id,
             }
             if row["status"] != "pending":
@@ -201,6 +231,7 @@ class Gateway:
                 params,
                 current_hash,
                 findings,
+                _chain_prefix(row["chain"]),
             )
             policy_input["approval"] = {
                 "approver_sub": approver.sub,
@@ -263,6 +294,7 @@ class Gateway:
             row["params"],
             row["params_sha256"],
             Findings(data_classification=tool.default_classification),
+            _chain_prefix(row["chain"]),
         )
         probe["approval"] = {
             "approver_sub": approver.sub,
@@ -285,25 +317,32 @@ class Gateway:
 
     def expire_due(self) -> int:
         """Pending actions past their TTL become 'expired' (= denied). Each one is audited."""
+        return self._expire("expires_at <= now()", (), "system", "approval window expired")
+
+    def expire_for_agent(self, agent_id: str, *, actor_sub: str, note: str) -> int:
+        """Kill switch: every pending action of this agent is expired (= denied)."""
+        return self._expire("agent_id = %s", (agent_id,), actor_sub, note)
+
+    def _expire(self, where: str, params: tuple[Any, ...], actor: str, note: str) -> int:
         expired = 0
         with psycopg.connect(self._dsn, row_factory=dict_row) as conn, conn.transaction():
             rows = conn.execute(
-                "SELECT id, action_id, agent_id, trace_id FROM pending_actions "
-                "WHERE status = 'pending' AND expires_at <= now() FOR UPDATE SKIP LOCKED"
+                "SELECT id, action_id, agent_id, trace_id FROM pending_actions "  # noqa: S608
+                f"WHERE status = 'pending' AND {where} FOR UPDATE SKIP LOCKED",
+                params,
             ).fetchall()
             for r in rows:
                 self._audit.append(
                     "APPROVAL_EXPIRED",
-                    {"approval_id": str(r["id"]), "action_id": str(r["action_id"])},
+                    {"approval_id": str(r["id"]), "action_id": str(r["action_id"]), "note": note},
                     trace_id=r["trace_id"],
                     agent_id=r["agent_id"],
-                    actor_sub="system",
+                    actor_sub=actor,
                 )
                 conn.execute(
                     "UPDATE pending_actions SET status = 'expired', decided_at = now(), "
-                    "decided_by = 'system', decision_note = 'approval window expired' "
-                    "WHERE id = %s",
-                    (r["id"],),
+                    "decided_by = %s, decision_note = %s WHERE id = %s",
+                    (actor, note, r["id"]),
                 )
                 expired += 1
         return expired
@@ -340,6 +379,59 @@ class Gateway:
         return GatewayResult(200, _jsonable(row))
 
     # ==================================================================================
+    # delegation
+    # ==================================================================================
+
+    def grant_delegation(
+        self,
+        *,
+        agent_client_id: str,
+        user: UserIdentity,
+        to_agent: str,
+        upstream: str | None = None,
+    ) -> GatewayResult:
+        """Agent (caller) wants to hand part of the user's task to agent `to_agent`."""
+        if self._chains is None:
+            return GatewayResult(404, {"detail": "delegation is not enabled"})
+        caller = self._registry.agent_by_client_id(agent_client_id)
+        target = self._registry.agent(to_agent)
+        if caller is None or caller.status != "active":
+            return GatewayResult(403, {"detail": "calling agent is not active"})
+        if target is None or target.status != "active":
+            return GatewayResult(403, {"detail": "target agent is not registered or not active"})
+        if target.id == caller.id:
+            return GatewayResult(422, {"detail": "an agent cannot delegate to itself"})
+        prefix: list[dict[str, str]] = [{"type": "user", "id": user.sub}]
+        if upstream:
+            try:
+                prefix = self._chains.verify(upstream, caller_agent_id=caller.id, user_sub=user.sub)
+            except ChainError as exc:
+                return GatewayResult(403, {"detail": str(exc)})
+        chain = [*prefix, {"type": "agent", "id": caller.id}]
+        grant = self._chains.mint(user_sub=user.sub, chain=chain, to_agent=target.id)
+        self._audit.append(
+            "DELEGATION_GRANTED",
+            {
+                "grant_id": grant.grant_id,
+                "to_agent": target.id,
+                "chain": [link["id"] for link in chain[1:]],
+                "expires_in": grant.expires_in,
+            },
+            trace_id=current_trace_id() or None,
+            agent_id=caller.id,
+            actor_sub=user.sub,
+        )
+        return GatewayResult(
+            200,
+            {
+                "grant_id": grant.grant_id,
+                "chain_token": grant.token,
+                "chain": [link["id"] for link in chain[1:]] + [target.id],
+                "expires_in": grant.expires_in,
+            },
+        )
+
+    # ==================================================================================
     # internals
     # ==================================================================================
 
@@ -370,15 +462,26 @@ class Gateway:
         params: dict[str, Any],
         p_hash: str,
         findings: Findings,
+        prefix: list[dict[str, str]] | None = None,
     ) -> dict[str, Any]:
-        agent_link = {"type": "agent", **agent.to_policy()}
+        """prefix = who asked this agent: [user] or, when delegated, [user, agent A, ...].
+        Every agent link gets its CURRENT status and allow-list from the registry."""
+        links: list[dict[str, Any]] = [{"type": "user", "id": user.sub}]
+        for link in (prefix or [])[1:]:
+            upstream = self._registry.agent(link["id"])
+            links.append(
+                {"type": "agent", **upstream.to_policy()}
+                if upstream
+                else {"type": "agent", "id": link["id"], "status": "unknown", "allowed_tools": []}
+            )
+        links.append({"type": "agent", **agent.to_policy()})
         return {
             "request_id": base["action_id"],
             "trace_id": base.get("trace_id", ""),
             "principal": {
                 "user": user.to_policy(),
                 "agent": agent.to_policy(),
-                "chain": [{"type": "user", "id": user.sub}, agent_link],
+                "chain": links,
             },
             "action": {
                 "tool": tool,
@@ -405,10 +508,11 @@ class Gateway:
         p_hash: str,
         decision: Decision,
         findings: Findings,
+        prefix: list[dict[str, str]],
     ) -> GatewayResult:
         approval_id = str(uuid.uuid4())
         expires_at = datetime.now(UTC) + self._ttl
-        chain = [{"type": "user", "id": user.sub}, {"type": "agent", "id": agent.id}]
+        chain = [*prefix, {"type": "agent", "id": agent.id}]
         # Audit first, with the parameter hash: this signed entry is what approval checks.
         self._audit.append(
             "APPROVAL_REQUESTED",
@@ -575,6 +679,11 @@ class Gateway:
             actor_sub=user.sub,
         )
         return GatewayResult(502, {**base, "error": error})
+
+
+def _chain_prefix(chain: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Stored chain [user, ..., agent] -> the part before the acting agent."""
+    return [{"type": str(x["type"]), "id": str(x["id"])} for x in chain[:-1]]
 
 
 def _recipient_domains(params: dict[str, Any]) -> list[str]:

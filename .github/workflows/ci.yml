@@ -86,7 +86,7 @@ jobs:
           curl -sf -H "X-Vault-Token: ci-root" -X POST \
             -d '{"type":"ed25519"}' http://127.0.0.1:8200/v1/transit/keys/audit-signing
 
-      - name: M1 + M2 acceptance tests (no skips allowed)
+      - name: M1-M4 acceptance tests (no skips allowed)
         run: |
           uv run pytest -v -m integration -rs tests/integration/ | tee pytest.log
           if grep -q " SKIPPED" pytest.log; then echo "Some integration tests were skipped"; exit 1; fi

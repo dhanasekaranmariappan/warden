@@ -1,0 +1,30 @@
+# LiteLLM proxy config for Warden's model-gateway (ARCHITECTURE 3.3).
+# Agents call ONE OpenAI-compatible endpoint (http://model-gateway:4000/v1) and pick a
+# model name below. Every call is reported to warden-core as MODEL_CALL (metadata only)
+# by warden_callback.py, which sits next to this file.
+
+model_list:
+  # Default: local Ollama on the host (RTX 4050, about 5 GB VRAM)
+  - model_name: local
+    litellm_params:
+      model: ollama_chat/qwen2.5:7b-instruct
+      api_base: os.environ/OLLAMA_BASE_URL
+      keep_alive: 30m
+  # Fallback when VRAM is tight
+  - model_name: local-small
+    litellm_params:
+      model: ollama_chat/llama3.2:3b
+      api_base: os.environ/OLLAMA_BASE_URL
+  # Optional cloud model; only works when ANTHROPIC_API_KEY is set in .env
+  - model_name: cloud
+    litellm_params:
+      model: anthropic/claude-sonnet-5-5
+      api_key: os.environ/ANTHROPIC_API_KEY
+
+litellm_settings:
+  callbacks: warden_callback.proxy_handler_instance
+  drop_params: true          # ignore OpenAI params a local model does not support
+  request_timeout: 120
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY   # agents present this key

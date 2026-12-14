@@ -36,6 +36,14 @@ def user(name: str) -> str:
     return token(grant_type="password", client_id="warden-dev-cli", username=name, password=PW)
 
 
+def fail(step: str, r: httpx.Response) -> int:
+    """Print what warden-core actually said instead of crashing on a missing key."""
+    print(f"{step} FAILED: HTTP {r.status_code}  {r.text[:300]}")
+    if r.status_code == 502:
+        print("   The tool-runner is not reachable. Check: make ps  and  make logs")
+    return 1
+
+
 def mail_count() -> int:
     return int(http.get(f"{MAILPIT}/api/v1/messages").json().get("total", 0))
 
@@ -59,6 +67,8 @@ def main() -> int:
         json={"tool": "query_customers", "params": {"region": "EU", "limit": 3}},
         headers=agent_headers,
     )
+    if r.status_code != 200:
+        return fail("1. read EU customers", r)
     rows = r.json()["result"]["rows"]
     print(f"1. read EU customers                 HTTP {r.status_code}  {len(rows)} rows")
 
@@ -73,6 +83,8 @@ def main() -> int:
         },
         headers=agent_headers,
     )
+    if r.status_code != 202:
+        return fail("2. e-mail customers to a partner", r)
     pending = r.json()
     print(f"2. e-mail customers to a partner     HTTP {r.status_code}  {pending.get('status')}")
     print(f"   why: {'; '.join(pending['decision']['reasons'])}")
