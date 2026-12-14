@@ -11,6 +11,7 @@ networks:
 
 volumes:
   pgdata: {}
+  openbao-keys: {}           # dev only: backup of the audit signing key (see openbao/init.sh)
 
 services:
   postgres:
@@ -84,11 +85,12 @@ services:
       SIGNING_KEY: ${WARDEN_AUDIT_SIGNING_KEY:-audit-signing}
     volumes:
       - ./openbao/init.sh:/init.sh:ro
+      - openbao-keys:/keys
     networks: [control_net]
     restart: "no"
 
   otel-collector:
-    image: otel/opentelemetry-collector-contrib:0.116.0
+    image: otel/opentelemetry-collector-contrib:0.117.0   # 0.116.0 ships a dynamically linked binary on scratch and cannot start
     command: ["--config=/etc/otelcol/config.yaml"]
     volumes:
       - ./otel/collector.yaml:/etc/otelcol/config.yaml:ro
