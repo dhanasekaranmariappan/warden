@@ -53,7 +53,7 @@ services:
       start_period: 30s
 
   opa:
-    image: openpolicyagent/opa:1.0.0
+    image: openpolicyagent/opa:1.23.2
     # OPA 1.x listens on localhost by default, so bind to all interfaces inside the container.
     # --watch: reload when a file in policies/warden changes (no restart after git pull).
     command: ["run", "--server", "--addr=0.0.0.0:8181", "--log-level=info", "--watch", "/policies"]
