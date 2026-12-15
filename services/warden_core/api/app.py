@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+import time
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
@@ -10,7 +11,7 @@ from typing import Annotated, Any
 
 import httpx
 import psycopg
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from opentelemetry import context, propagate
 from pydantic import BaseModel, Field
@@ -21,6 +22,7 @@ from warden_common.telemetry import setup_tracing
 from warden_core.audit import AuditWriter, OpenBaoTransitSigner, Signer, SigningError
 from warden_core.auth import AuthError, TokenVerifier, UserIdentity, bearer
 from warden_core.console.routes import router as console_router
+from warden_core.services import reports
 from warden_core.services.delegation import ChainSigner
 from warden_core.services.gateway import Gateway
 from warden_core.services.guardrails import DefaultGuardrails, Guardrails
@@ -32,6 +34,7 @@ from warden_core.services.killswitch import (
     OpenBaoTokenRevoker,
     SecretRevoker,
 )
+from warden_core.services.metrics import CONTENT_TYPE, Metrics
 from warden_core.services.model_calls import ModelCallEvent, record_model_call
 from warden_core.services.policy import OpaClient, PolicyEngine
 from warden_core.services.registry import Agent, Registry, RegistryError
@@ -46,6 +49,7 @@ class Deps:
     gateway: Gateway
     killswitch: KillSwitch
     audit: AuditWriter
+    metrics: Metrics
     settings: Settings
     signer: Signer
     dsn: str
@@ -67,7 +71,8 @@ def build_deps(
     signer = signer or OpenBaoTransitSigner(
         settings.openbao_addr, settings.openbao_dev_root_token, settings.warden_audit_signing_key
     )
-    audit = AuditWriter(settings.warden_app_db_url, signer)
+    metrics = Metrics(settings.warden_app_db_url)
+    audit = AuditWriter(settings.warden_app_db_url, signer, on_append=metrics.on_audit)
     registry = Registry(settings.warden_app_db_url, audit)
     gateway = Gateway(
         registry=registry,
@@ -109,6 +114,7 @@ def build_deps(
         gateway=gateway,
         killswitch=killswitch,
         audit=audit,
+        metrics=metrics,
         settings=settings,
         signer=signer,
         dsn=settings.warden_app_db_url,
@@ -175,6 +181,20 @@ def require_user(d: DepsDep, authorization: Annotated[str | None, Header()] = No
 
 UserDep = Annotated[UserIdentity, Depends(require_user)]
 
+REPORT_ROLES = {"auditor", ADMIN_ROLE}
+
+
+def require_report_reader(
+    d: DepsDep, authorization: Annotated[str | None, Header()] = None
+) -> UserIdentity:
+    user = d.verifier.user(bearer(authorization))
+    if not REPORT_ROLES & set(user.roles):
+        raise HTTPException(403, "auditor or governance_admin role required")
+    return user
+
+
+ReportReaderDep = Annotated[UserIdentity, Depends(require_report_reader)]
+
 
 def create_app(deps: Deps | None = None) -> FastAPI:
     setup_tracing("warden-core")
@@ -235,12 +255,16 @@ def create_app(deps: Deps | None = None) -> FastAPI:
         if not x_warden_user_token:
             raise AuthError("missing X-Warden-User-Token")
         user = d.verifier.user(x_warden_user_token)
+        started = time.perf_counter()
         result = d.gateway.propose(
             agent_client_id=client_id,
             user=user,
             tool_name=body.tool,
             params=body.params,
             delegation=x_warden_chain,
+        )
+        d.metrics.propose_seconds.labels(str(result.status_code)).observe(
+            time.perf_counter() - started
         )
         return JSONResponse(result.body, status_code=result.status_code)
 
@@ -269,6 +293,36 @@ def create_app(deps: Deps | None = None) -> FastAPI:
         client_id = d.verifier.agent_client_id(bearer(authorization))
         result = d.gateway.action_status(action_id, client_id)
         return JSONResponse(result.body, status_code=result.status_code)
+
+    # -- Compliance report (ARCHITECTURE 12) ---------------------------------------------
+
+    @app.get("/v1/reports/compliance")
+    def compliance_report(
+        d: DepsDep,
+        _: ReportReaderDep,
+        start: Annotated[str | None, Query(alias="from")] = None,
+        end: Annotated[str | None, Query(alias="to")] = None,
+        fmt: Annotated[str, Query(alias="format", pattern="^(md|html|pdf)$")] = "md",
+    ) -> Response:
+        """Evidence for a period (default: the last 30 days). Dates as YYYY-MM-DD."""
+        try:
+            period = reports.parse_period(start, end)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        report = reports.generate(
+            d.dsn, d.signer, *period, tool_runner_runtime=d.settings.tool_runner_runtime
+        )
+        content, media, ext = reports.render(report, fmt)
+        name = f"warden-compliance-{period[0]:%Y%m%d}-{period[1]:%Y%m%d}.{ext}"
+        disposition = "inline" if fmt == "html" else f'attachment; filename="{name}"'
+        return Response(content, media_type=media, headers={"Content-Disposition": disposition})
+
+    # -- Metrics -------------------------------------------------------------------------
+
+    @app.get("/metrics", include_in_schema=False)
+    def metrics(d: DepsDep) -> Response:
+        """Prometheus scrape. Aggregates only, no personal data (see services/metrics.py)."""
+        return Response(d.metrics.render(), media_type=CONTENT_TYPE)
 
     # -- Model gateway ------------------------------------------------------------------
 

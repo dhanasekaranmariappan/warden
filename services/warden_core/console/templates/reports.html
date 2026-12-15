@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Compliance report</h1>
+<p class="sub">Evidence from the signed audit log for a period, mapped to the EU AI Act (Art. 9, 12, 14, 15) and ISO/IEC 42001. The audit chain is verified while the report is built. It supports compliance work; it is not legal advice.</p>
+{% if allowed %}
+<form method="get" action="/console/reports/compliance" target="_blank">
+  <label>From <input type="date" name="start" value="{{ start }}" required></label>
+  <label>To <input type="date" name="end" value="{{ end }}" required></label>
+  <label>Format
+    <select name="fmt">
+      <option value="html">View in the browser</option>
+      <option value="pdf">PDF</option>
+      <option value="md">Markdown</option>
+    </select>
+  </label>
+  <button class="primary" type="submit">Generate</button>
+</form>
+{% else %}
+<p>Reports are available to auditors and governance admins.</p>
+{% endif %}
+{% endblock %}

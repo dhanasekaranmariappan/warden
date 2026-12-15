@@ -1,0 +1,126 @@
+# Warden compliance report
+
+**Period:** {{ r.start | ts }} to {{ r.end | ts }}  
+**Generated:** {{ r.generated_at | ts }}  
+**Audit chain:** **{{ r.chain_status }}**{% if r.chain and r.chain.ok %} ({{ r.chain.checked }} entries verified, chain intact){% elif r.chain %} ({{ r.chain | cell }}){% else %} (signer unavailable: {{ r.chain_error | cell }}){% endif %}
+
+> This report supports compliance work. It is not legal advice. All figures come from
+> Warden's signed, hash-chained audit log and agent registry.
+
+## Summary
+
+| Item | Value |
+|---|---|
+| Audit chain verification | **{{ r.chain_status }}** |
+| Audit entries in the period / in total | {{ r.events_in_period }} / {{ r.events_total }} |
+| Registered agents | {{ r.agents | length }} ({{ r.agents | selectattr("status", "equalto", "active") | list | length }} active) |
+| Policy decisions | {{ r.decisions.values() | sum }} (allow {{ r.decisions.get("allow", 0) }}, require approval {{ r.decisions.get("require_approval", 0) }}, deny {{ r.decisions.get("deny", 0) }}) |
+| Approvals requested / granted / rejected / expired | {{ r.approvals.get("requested", 0) }} / {{ r.approvals.get("granted", 0) }} / {{ r.approvals.get("rejected", 0) }} / {{ r.approvals.get("expired", 0) }} |
+| Kill-switch activations | {{ r.suspensions | length }} |
+| Model calls (tokens in / out) | {{ r.model_calls.calls }} ({{ r.model_calls.prompt_tokens }} / {{ r.model_calls.completion_tokens }}) |
+
+## EU AI Act Art. 9: risk management
+
+### Agent inventory
+
+| Agent | Owner | Risk | Status | Allowed tools | Executed | Held | Denied |
+|---|---|---|---|---|---|---|---|
+{% for a in r.agents %}
+| {{ a.id | cell }} ({{ a.display_name | cell }}) | {{ a.owner_sub | cell }} | {{ a.risk_level | cell }} | {{ a.status | cell }} | {{ a.allowed_tools | join(", ") | cell }} | {{ a.executed }} | {{ a.held }} | {{ a.denied }} |
+{% endfor %}
+
+### Policy versions in force
+
+{% if r.policy_versions %}
+| Policy version | First decision | Last decision | Decisions |
+|---|---|---|---|
+{% for p in r.policy_versions %}
+| `{{ p.version | cell }}` | {{ p.first_seen | ts }} | {{ p.last_seen | ts }} | {{ p.decisions }} |
+{% endfor %}
+{% else %}
+No OPA decisions in this period.
+{% endif %}
+
+The version is a content hash of the Rego modules OPA had loaded. Each new version is
+also recorded as `POLICY_BUNDLE_LOADED`. Policy changes are tested in CI (`opa test`,
+scenario fixtures) before they are merged.
+
+### Decisions
+
+| Effect | Count |
+|---|---|
+{% for effect, n in r.decisions | dictsort %}
+| {{ effect | cell }} | {{ n }} |
+{% endfor %}
+
+| Decided by | Count |
+|---|---|
+{% for source, n in r.decisions_by_source | dictsort %}
+| {{ source | cell }} | {{ n }} |
+{% endfor %}
+
+{% if r.top_deny_reasons %}
+Most frequent deny reasons:
+
+| Reason | Count |
+|---|---|
+{% for reason, n in r.top_deny_reasons %}
+| {{ reason | cell }} | {{ n }} |
+{% endfor %}
+{% endif %}
+
+## Art. 12: record-keeping
+
+- Every proposal, decision, approval, execution, model call and lifecycle change is an
+  entry in an append-only, hash-chained log; each entry is signed with Ed25519 (OpenBao
+  transit). Updates and deletes are blocked by database grants and a trigger.
+- Verification of the **whole** chain at report time: **{{ r.chain_status }}**{% if r.chain %}, {{ r.chain.checked }} entries checked{% if not r.chain.ok %}, first broken entry: seq {{ r.chain.first_broken_seq }} ({{ r.chain.reason | cell }}){% endif %}{% endif %}.
+- Entries in this period: {{ r.events_in_period }}.
+
+## Art. 14: human oversight
+
+### Approvals
+
+| Requested | Granted | Rejected | Expired | Median time to decide |
+|---|---|---|---|---|
+| {{ r.approvals.get("requested", 0) }} | {{ r.approvals.get("granted", 0) }} | {{ r.approvals.get("rejected", 0) }} | {{ r.approvals.get("expired", 0) }} | {% if r.approval_minutes_median is not none %}{{ r.approval_minutes_median }} min{% else %}n/a{% endif %} |
+
+Approvers can't approve their own requests; an approval is bound to the exact parameter
+hash recorded in the signed request entry.
+
+### Kill switch
+
+{% if r.suspensions %}
+| When | Agent | By | Suspend-to-block | Keycloak | OpenBao | Pending expired |
+|---|---|---|---|---|---|---|
+{% for s in r.suspensions %}
+| {{ s.ts | ts }} | {{ s.agent_id | cell }} | {{ s.actor_sub | cell }} | {{ s.blocked_after_ms }} ms | {{ s.steps.keycloak | cell }} | {{ s.steps.openbao | cell }} | {{ s.steps.pending_expired | cell }} |
+{% endfor %}
+{% else %}
+No kill-switch activations in this period.
+{% endif %}
+
+## Art. 15: robustness and cybersecurity
+
+| Guardrail checks | With personal data | Possible prompt injection | Restricted data |
+|---|---|---|---|
+| {{ r.guardrails.checked }} | {{ r.guardrails.pii }} | {{ r.guardrails.injection }} | {{ r.guardrails.restricted }} |
+
+- Tool sandbox: tool-runner runs with **{{ r.tool_runner_runtime | cell }}**{% if r.tool_runner_runtime == "runsc" %} (gVisor){% else %} (hardened runc: read-only root, no capabilities, internal network only){% endif %}; tools get a per-execution token valid for one action.
+- Agents reach tools only through the Action Gateway, from an isolated network (checked by `make network-test`).
+- Red-team tests run in CI, including a prompt-injection document that tries to e-mail customer data to an attacker (held or denied; nothing is sent).
+- Model calls: {{ r.model_calls.calls }} ({{ r.model_calls.failures }} failed); only hashes and counts are stored, never prompt text. Delegations granted: {{ r.delegations }}.
+
+## ISO/IEC 42001: ownership, lifecycle and change history
+
+Every agent has a named owner (see the inventory above). Lifecycle changes in this period:
+
+{% if r.lifecycle %}
+| When | Event | Agent | By | Change | Reason |
+|---|---|---|---|---|---|
+{% for e in r.lifecycle %}
+| {{ e.ts | ts }} | {{ e.event_type | cell }} | {{ e.agent_id | cell }} | {{ e.actor_sub | cell }} | {% if e.from_status %}{{ e.from_status | cell }} → {{ e.to_status | cell }}{% endif %} | {{ (e.reason or "") | cell }} |
+{% endfor %}
+{% else %}
+No lifecycle changes in this period.
+{% endif %}

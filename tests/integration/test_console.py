@@ -36,6 +36,7 @@ pytestmark = pytest.mark.integration
 
 SESSION_SECRET = "test-console-session-secret-0123456789"
 MARKO = user_token("marko", "manager")
+OLLI = user_token("olli", "auditor")
 ANITA = user_token("anita", "analyst")
 SARA = user_token("sara", "governance_admin")
 FINANCE = agent_token("agent-finance-assistant")
@@ -146,3 +147,18 @@ def test_activity_trace_and_audit_verify_pages(db: PgDatabase) -> None:
     assert "AGENT_SUSPENDED" in client.get("/console/activity").text
     r = client.post("/console/audit/verify", headers={"X-CSRF-Token": "csrf-1"})
     assert r.status_code == 200 and "intact" in r.text
+
+
+def test_auditor_downloads_the_compliance_report_from_the_console(db: PgDatabase) -> None:
+    client, _ = make(db)
+    login_as(client, OLLI)
+    page = client.get("/console/reports").text
+    assert "Generate" in page and 'name="fmt"' in page
+    r = client.get("/console/reports/compliance", params={"fmt": "pdf"})
+    assert r.status_code == 200 and r.content.startswith(b"%PDF")
+    r = client.get("/console/reports/compliance", params={"fmt": "html"})
+    assert "Audit chain:</strong> <strong>OK" in r.text
+
+    login_as(client, MARKO)  # managers approve; they don't get compliance reports
+    assert "available to auditors" in client.get("/console/reports").text
+    assert client.get("/console/reports/compliance").status_code == 403

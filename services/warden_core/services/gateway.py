@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -37,7 +38,7 @@ from warden_core.audit import AuditWriter
 from warden_core.auth import UserIdentity
 from warden_core.services.delegation import ChainError, ChainSigner
 from warden_core.services.guardrails import Findings, Guardrails, GuardrailUnavailable
-from warden_core.services.policy import Decision, PolicyEngine, PolicyUnavailable
+from warden_core.services.policy import Decision, PolicyEngine, PolicyUnavailable, PolicyVersion
 from warden_core.services.registry import Agent, Registry
 
 tracer = trace.get_tracer("warden.gateway")
@@ -74,6 +75,8 @@ class Gateway:
         self._dsn = dsn
         self._ttl = approval_ttl
         self._chains = chains
+        self._recorded_policy_version: str | None = None
+        self._version_lock = threading.Lock()
 
     # ==================================================================================
     # propose
@@ -608,13 +611,50 @@ class Gateway:
         agent_id: str | None,
         user: UserIdentity,
     ) -> None:
+        payload: dict[str, Any] = {
+            "action_id": base["action_id"],
+            "source": source,
+            **decision.to_dict(),
+        }
+        if source == "opa":
+            payload["policy_version"] = self._policy_version()
         self._audit.append(
             "POLICY_DECISION",
-            {"action_id": base["action_id"], "source": source, **decision.to_dict()},
+            payload,
             trace_id=base.get("trace_id") or None,
             agent_id=agent_id,
             actor_sub=user.sub,
         )
+
+    def _policy_version(self) -> str:
+        """The version of the policy OPA used. The first decision under a new version also
+        writes POLICY_BUNDLE_LOADED, so the log shows when each policy came into force."""
+        version_fn = getattr(self._policy, "version", None)
+        if version_fn is None:
+            return "unknown"
+        pv: PolicyVersion = version_fn()
+        if pv.version == "unknown":
+            return pv.version
+        with self._version_lock:
+            self._record_version(pv)
+        return pv.version
+
+    def _record_version(self, pv: PolicyVersion) -> None:
+        if self._recorded_policy_version is None:
+            with psycopg.connect(self._dsn) as conn:
+                row = conn.execute(
+                    "SELECT payload->>'policy_version' FROM audit_log "
+                    "WHERE event_type = 'POLICY_BUNDLE_LOADED' ORDER BY seq DESC LIMIT 1"
+                ).fetchone()
+            self._recorded_policy_version = row[0] if row else ""
+        if pv.version != self._recorded_policy_version:
+            self._audit.append(
+                "POLICY_BUNDLE_LOADED",
+                {"policy_version": pv.version, "modules": list(pv.modules)},
+                trace_id=current_trace_id() or None,
+                actor_sub="system",
+            )
+            self._recorded_policy_version = pv.version
 
     def _deny(
         self,

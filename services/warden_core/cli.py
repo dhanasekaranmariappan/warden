@@ -1,4 +1,6 @@
-"""Command line:  uv run warden audit verify | uv run warden audit demo --count 20"""
+"""Command line:
+warden audit verify | warden audit demo --count 20 | warden report --format pdf -o r.pdf
+"""
 
 from __future__ import annotations
 
@@ -30,6 +32,12 @@ def main(argv: list[str] | None = None) -> int:
     d = audit.add_parser("demo", help="write demo events (dev only)")
     d.add_argument("--count", type=int, default=10)
 
+    rep = sub.add_parser("report", help="compliance report (ARCHITECTURE 12)")
+    rep.add_argument("--from", dest="start", help="YYYY-MM-DD (default: 30 days before --to)")
+    rep.add_argument("--to", dest="end", help="YYYY-MM-DD, inclusive (default: now)")
+    rep.add_argument("--format", choices=["md", "html", "pdf"], default="md")
+    rep.add_argument("-o", "--output", type=Path, help="file to write (default: stdout for md)")
+
     args = parser.parse_args(argv)
     try:
         return _run(args)
@@ -41,6 +49,25 @@ def main(argv: list[str] | None = None) -> int:
 
 def _run(args: argparse.Namespace) -> int:
     s = Settings()
+
+    if args.group == "report":
+        from warden_core.services import reports
+
+        period = reports.parse_period(args.start, args.end)
+        report = reports.generate(
+            s.warden_app_db_url, _signer(s), *period, tool_runner_runtime=s.tool_runner_runtime
+        )
+        content, _, _ = reports.render(report, args.format)
+        if args.output:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_bytes(content)
+            print(f"{args.output}: audit chain {report.chain_status}")
+        elif args.format == "pdf":
+            print("--format pdf needs -o FILE", file=sys.stderr)
+            return 2
+        else:
+            sys.stdout.write(content.decode())
+        return 0 if report.chain_status == "OK" else 1
 
     if args.cmd == "verify":
         result = verify_chain(s.warden_app_db_url, _signer(s), args.checkpoints)

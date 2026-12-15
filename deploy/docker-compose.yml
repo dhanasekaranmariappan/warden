@@ -160,6 +160,7 @@ services:
       KEYCLOAK_ADMIN_CLIENT_SECRET: ${KEYCLOAK_ADMIN_CLIENT_SECRET:-change-me-dev-core-admin}
       CHAIN_SECRET: ${CHAIN_SECRET:-change-me-dev-chain-secret-32-bytes-minimum}
       MODEL_GATEWAY_SECRET: ${MODEL_GATEWAY_SECRET:-change-me-dev-model-gateway-secret}
+      TOOL_RUNNER_RUNTIME: ${TOOL_RUNNER_RUNTIME:-runc}   # shown in the compliance report
       OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
     ports: ["127.0.0.1:8000:8000"]
     depends_on:
@@ -239,3 +240,32 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     mem_limit: 384m
+
+  # --- Optional metrics profile (make metrics-up); not started by make up ----------------
+
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    profiles: [metrics]
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.retention.time=7d"]
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports: ["127.0.0.1:9090:9090"]
+    networks: [obs_net]
+    mem_limit: 256m
+
+  grafana:
+    image: grafana/grafana:11.4.0
+    profiles: [metrics]
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"      # local dev: read-only dashboard without login
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-change-me-dev}
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports: ["127.0.0.1:3000:3000"]
+    networks: [obs_net]
+    mem_limit: 256m
+    depends_on: [prometheus]

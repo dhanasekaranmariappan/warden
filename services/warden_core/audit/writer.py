@@ -10,6 +10,7 @@ If signing or anything else fails, the transaction rolls back and nothing is wri
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -70,8 +71,10 @@ class AuditWriter:
         *,
         checkpoint_every: int = 100,
         checkpoint_path: Path | None = None,
+        on_append: Callable[[str, dict[str, Any]], None] | None = None,
     ) -> None:
         self._dsn = dsn
+        self._on_append = on_append  # e.g. metrics; called after the commit
         self._signer = signer
         self._checkpoint_every = checkpoint_every
         self._checkpoint_path = checkpoint_path
@@ -131,6 +134,8 @@ class AuditWriter:
         result = AuditEntry(seq, ts, event_type, entry_hash, prev_hash, signature, key_version)
         if self._checkpoint_path and seq % self._checkpoint_every == 0:
             self._write_checkpoint(result)
+        if self._on_append is not None:
+            self._on_append(event_type, payload)
         return result
 
     def _write_checkpoint(self, entry: AuditEntry) -> None:

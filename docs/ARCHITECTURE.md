@@ -366,6 +366,8 @@ Guardrails **inform** policy and never decide on their own.
 - Span attributes: `warden.agent_id`, `warden.tool`, `warden.decision`, `warden.policy_version`. **No PII in attributes.**
 - Metrics, from Milestone 5: decision latency p50 and p95, decisions by effect, pending approvals, and suspend-to-block time.
 
+**As built in M5.** `GET /metrics` on warden-core (Prometheus text format, no auth; it serves aggregates only). Counters are fed by `AuditWriter` after each committed append, so a dashboard and the audit log count the same events: `warden_audit_events_total{event_type}`, `warden_policy_decisions_total{effect,source}`, `warden_actions_total{tool,outcome}`, `warden_approvals_total{outcome}`, `warden_suspensions_total`, `warden_model_calls_total{status}`, `warden_model_tokens_total{kind}`, `warden_guardrail_findings_total{kind}`. Histograms: `warden_propose_seconds{status_code}` and `warden_suspend_to_block_seconds`. Gauges are read from Postgres at scrape time: `warden_agents{status}` and `warden_pending_approvals`. Labels are bounded (catalogue tool names, fixed effects, sources and outcomes) and never carry personal data. A metrics error never affects an audit write. Prometheus and Grafana (with a provisioned "Warden overview" dashboard) are an optional compose profile: `make metrics-up`, about 0.5 GB more.
+
 ---
 
 ## 9. Deployment: laptop (Docker Compose)
@@ -391,6 +393,8 @@ On Linux the Ollama service listens on 127.0.0.1 only by default, which containe
 | model-gateway (LiteLLM proxy) | 768 MB limit |
 | Guardrails (pattern-based, inside warden-core; Presidio + spaCy later adds about 500 MB) | under 20 MB |
 
+The optional metrics profile (Prometheus + Grafana, 2 × 256 MB limits) is not started by `make up`.
+
 As of M4 the `mem_limit` values in `docker-compose.yml` add up to about 3.6 GB (ceilings, not usage), inside the 6 GB budget.
 
 Local LLM: `qwen2.5:7b-instruct` (Q4_K_M) fits in 6 GB of VRAM. If it's tight, fall back to `llama3.2:3b`. For hard reasoning, set a cloud API key in model-gateway.
@@ -413,14 +417,15 @@ The same request from anita with `to: colleague@warden.local` is allowed without
 ---
 
 ## 11. Security requirements (checklist)
-- [ ] Fail closed on every dependency error.
-- [ ] Agents can't reach Postgres, OPA, OpenBao or tool-runner (network test: `make network-test`, M4).
-- [ ] tool-runner rejects any call without a valid, unexpired execution token bound to `action_id`.
-- [ ] Approver ≠ requester, the approver has the required role, and the params hash is unchanged.
-- [ ] No secrets or raw PII in logs, spans or audit payloads (a test scans them).
-- [ ] Audit writes can't be updated or deleted by the app role (DB test).
-- [ ] Policy changes only through Git. The OPA bundle revision is recorded in every decision.
-- [ ] Dependencies are pinned. `pip-audit` and `trivy` run in CI.
+Status at the end of the MVP (M5); each item names the check that proves it.
+- [x] Fail closed on every dependency error: OPA, Postgres, the signer, guardrails, tool-runner, Keycloak on reactivation (`test_gateway.py`, `test_audit_log.py`, `test_approvals.py`, `test_killswitch.py`).
+- [x] Agents can't reach Postgres, OPA, OpenBao or tool-runner: `make network-test`, run in CI on the full stack (M4/M5).
+- [x] tool-runner rejects any call without a valid, unexpired execution token bound to `action_id` (`test_tool_runner_refuses_calls_without_a_valid_exec_token`, M2).
+- [x] Approver ≠ requester, the approver has the required role, and the params hash is unchanged, read from the signed log (`test_approvals.py`).
+- [x] No secrets or raw PII in logs, spans or audit payloads (`test_no_raw_pii_in_audit_logs_or_spans`). Reports and metrics are checked too (`test_reports.py`).
+- [x] Audit writes can't be updated or deleted by the app role (`test_audit_log.py`).
+- [x] Policy changes only through Git: OPA loads `policies/warden` from the repo, and its API is reachable only on `control_net`. The policy version is recorded in every decision (M5).
+- [x] Dependencies are pinned (`uv.lock`, image tags). `pip-audit` and a Trivy image scan run in CI (M5).
 
 ## 12. Compliance mapping (for reports)
 | Requirement | Warden evidence |
@@ -432,6 +437,17 @@ The same request from anita with `to: colleague@warden.local` is allowed without
 | ISO/IEC 42001 | Agent ownership, lifecycle states, change history |
 
 *This mapping supports compliance work but isn't legal advice.*
+
+**As built in M5.** `GET /v1/reports/compliance?from=YYYY-MM-DD&to=YYYY-MM-DD&format=md|html|pdf` (roles `auditor` or `governance_admin`; default period is the last 30 days, at most one year; `to` as a date includes that day). The same report is available as `warden report --format pdf -o FILE`, `make report`, and under **Reports** in the Console. It is built from the audit log and the registry only (`services/warden_core/services/reports.py`, template `report_templates/compliance.md.j2`). PDF is rendered with WeasyPrint. Contents:
+- Summary, plus **verification of the whole chain at report time**: OK, BROKEN (with the first broken seq) or UNAVAILABLE (signer down). It is never "OK" unless verified.
+- Art. 9: agent inventory with owner, risk, status, allow-list and per-agent executed, held and denied counts. Policy versions in force, with first and last decision. Decisions by effect and by source. Most frequent deny reasons.
+- Art. 12: how the log works, the chain result and entry counts.
+- Art. 14: approvals (requested, granted, rejected, expired, median time to decide) and every kill-switch activation with suspend-to-block and the step outcomes.
+- Art. 15: guardrail checks (personal data, possible injection, restricted data), the tool-runner sandbox runtime (`TOOL_RUNNER_RUNTIME`, set by `make up`), network isolation, red-team tests in CI, and model-call counts.
+- ISO/IEC 42001: owners and every lifecycle change in the period (who, from → to, reason).
+- Evidence, not data: the report contains no parameter values, customer data or prompts. Every value is HTML-escaped and pipe-escaped before it goes into a table, so an agent's display name cannot inject markup into the HTML or PDF.
+
+**Policy versions (M5).** The gateway records a `policy_version` in every OPA `POLICY_DECISION`. It is a content hash over the Rego modules OPA has loaded (`GET /v1/policies`, cached for 5 s), so it is the same on a laptop and in CI. The first decision under a new version also writes `POLICY_BUNDLE_LOADED` with the version and the module names.
 
 ## 13. Roadmap after the MVP
 - RFC 8693 token exchange for the `act` chain, replacing the signed header.

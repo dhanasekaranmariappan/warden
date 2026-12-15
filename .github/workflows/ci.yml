@@ -50,6 +50,11 @@ jobs:
       - run: uv run mypy
       - run: uv run pytest -q
 
+      - name: Known vulnerabilities in Python dependencies (pip-audit)
+        run: |
+          uv export --frozen --no-dev --no-hashes --no-emit-project --format requirements-txt -o requirements.txt
+          uvx pip-audit==2.9.0 -r requirements.txt --no-deps --disable-pip --strict
+
   integration:
     name: Audit log + gateway (Postgres, OpenBao, OPA)
     runs-on: ubuntu-latest
@@ -100,3 +105,68 @@ jobs:
       - run: docker compose --env-file .env -f deploy/docker-compose.yml config --quiet
       - name: Build the warden-app image
         run: docker compose --env-file .env -f deploy/docker-compose.yml build migrate
+
+      - name: Image scan (Trivy), fail on fixable CRITICAL
+        run: |
+          scan() { docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+                   aquasec/trivy:0.58.1 image --no-progress --ignore-unfixed "$@" warden-app:dev; }
+          scan --severity HIGH --exit-code 0          # report only
+          scan --severity CRITICAL --exit-code 1      # gate
+
+  e2e:
+    name: Full stack on a clean clone (smoke, network isolation, demo, report)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Start the clock (fresh-machine quick start)
+        run: echo "STARTED=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: cp .env.example .env && make install
+
+      - name: make up
+        run: make up
+
+      - name: Wait for the stack
+        run: |
+          wait_for() { for i in $(seq 1 90); do curl -sf "$1" >/dev/null && return 0; sleep 2; done
+                       echo "timeout: $1"; return 1; }
+          wait_for http://localhost:8080/realms/warden/.well-known/openid-configuration
+          wait_for http://localhost:8000/healthz
+          wait_for http://localhost:8100/healthz
+          echo "STACK_UP=$(date +%s)" >> "$GITHUB_ENV"
+
+      - run: make smoke
+      - run: make policy-test
+      - name: Network isolation (agents cannot reach Postgres, OPA, OpenBao, tool-runner)
+        run: make network-test
+      - name: ARCHITECTURE 10 demo as a test (scripted model, auto-approve)
+        run: make e2e
+      - name: Compliance report for the demo period (must say OK)
+        run: |
+          make report
+          grep -q '\*\*Audit chain:\*\* \*\*OK\*\*' reports/compliance-*.md
+          head -c 4 reports/compliance-*.pdf | grep -q '%PDF'
+      - run: make audit-verify
+
+      - name: Quick-start timing
+        if: always()
+        run: |
+          now=$(date +%s)
+          up=$(( ${STACK_UP:-$now} - STARTED )); total=$(( now - STARTED ))
+          {
+            echo "### Fresh clone on a clean runner"
+            echo "- clone to stack up: $((up / 60)) min $((up % 60)) s (target: under 15 min, no model download)"
+            echo "- clone to demo, report and audit verify done: $((total / 60)) min $((total % 60)) s"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: compliance-report
+          path: reports/
+          if-no-files-found: ignore
+
+      - name: Logs on failure
+        if: failure()
+        run: docker compose --env-file .env -f deploy/docker-compose.yml logs --tail 80

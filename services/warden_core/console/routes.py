@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import secrets
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
@@ -228,6 +229,48 @@ def trace_page(request: Request, trace_id: str) -> Response:
     return _render(
         request, "trace.html", user, rows=rows, trace_id=trace_id, jaeger=d.settings.jaeger_ui_url
     )
+
+
+@router.get("/reports")
+def reports_page(request: Request) -> Response:
+    user = _guard(request)
+    if isinstance(user, Response):
+        return user
+    today = datetime.now(UTC).date()
+    allowed = bool({"auditor", "governance_admin"} & set(user.roles))
+    return _render(
+        request,
+        "reports.html",
+        user,
+        allowed=allowed,
+        start=(today - timedelta(days=30)).isoformat(),
+        end=today.isoformat(),
+    )
+
+
+@router.get("/reports/compliance")
+def reports_download(
+    request: Request, start: str = "", end: str = "", fmt: str = "html"
+) -> Response:
+    from warden_core.services import reports
+
+    user = _guard(request)
+    if isinstance(user, Response):
+        return user
+    if not {"auditor", "governance_admin"} & set(user.roles) or fmt not in ("md", "html", "pdf"):
+        return HTMLResponse("Reports are for auditors and governance admins.", 403)
+    try:
+        period = reports.parse_period(start or None, end or None)
+    except ValueError as exc:
+        return HTMLResponse(f"Invalid period: {exc}", 422)
+    d = _deps(request)
+    report = reports.generate(
+        d.dsn, d.signer, *period, tool_runner_runtime=d.settings.tool_runner_runtime
+    )
+    content, media, ext = reports.render(report, fmt)
+    name = f"warden-compliance-{period[0]:%Y%m%d}-{period[1]:%Y%m%d}.{ext}"
+    disposition = "inline" if fmt == "html" else f'attachment; filename="{name}"'
+    return Response(content, media_type=media, headers={"Content-Disposition": disposition})
 
 
 @router.get("/audit")

@@ -87,17 +87,21 @@ Run locally: `make up && make agent-test && make network-test && make demo` (or 
 - Delegation-chain scenario fixtures (`chain_too_long_denied`, `suspended_agent_in_chain_denied`) are now replayed end to end through real agents in `tests/integration/test_delegation.py`.
 - Kill-switch ordering and agent secrets: `docs/decisions/0002-kill-switch.md`.
 
-## M5: Reports, metrics and hardening (day 19–23)
+## M5: Reports, metrics and hardening (day 19–23) ✅ Done (CI's full-stack job confirms the last two checks)
+
+Run locally: `make up && make e2e && make report` (then open `reports/compliance-<date>.pdf`); optional `make metrics-up`.
 **Build**
-- `GET /v1/reports/compliance?from=&to=`: a Markdown report (then PDF with WeasyPrint) using the ARCHITECTURE §12 mapping. It includes the agent inventory with owners, decision counts, approvals, suspensions, chain verification and policy versions.
-- Prometheus metrics endpoint and a small Grafana dashboard (optional, only if RAM allows).
-- CI with GitHub Actions: ruff, mypy, pytest, `opa test`, pip-audit, trivy image scan, and the compose smoke test.
-- README quick start, a 5-minute demo script, and a recorded demo GIF.
+- `GET /v1/reports/compliance?from=&to=`: a Markdown report, rendered to PDF with WeasyPrint, using the ARCHITECTURE §12 mapping. It includes the agent inventory with owners, decision counts, approvals, suspensions, chain verification and policy versions. Also available as `warden report`, `make report` and Console → Reports.
+- Prometheus metrics endpoint and a small Grafana dashboard, in an optional compose profile (`make metrics-up`).
+- CI with GitHub Actions: ruff, mypy, pytest, `opa test`, pip-audit, a Trivy image scan, and a full-stack job on a clean runner (smoke, network test, demo, report, audit verify).
+- README quick start, a 5-minute demo script (`docs/DEMO.md`), and a recipe for the demo GIF (`make demo-gif`).
+- Policy versions recorded in every decision (`POLICY_BUNDLE_LOADED` when one changes).
 
 **Acceptance**
-- [ ] The report generates for the demo period and shows chain verification as `OK`.
-- [ ] CI is green on a clean clone.
-- [ ] A fresh-machine quick start works in under 15 minutes (excluding model download).
+- [x] The report generates for the demo period and shows chain verification as `OK` (`test_report_for_the_demo_period_shows_the_chain_as_ok`). A tampered log makes it say `BROKEN`, and a signer outage makes it say `UNAVAILABLE`. On the real stack, CI's full-stack job runs `make report` after the demo and fails unless the report says OK.
+- [ ] CI is green on a clean clone. The `e2e` job does exactly this on every push. **Check the first run after you push M5.**
+- [ ] A fresh-machine quick start works in under 15 minutes (excluding model download). The `e2e` job writes "clone to stack up" and "clone to demo done" times to its summary. **Check the numbers there.** Your own laptop will be slower the first time (image downloads).
+- The demo GIF needs a terminal recorder on your machine: `make demo-gif` (vhs). Add it to the README afterwards.
 
 ## After the MVP (backlog, see ARCHITECTURE §13)
 Token exchange (RFC 8693) · Helm, k3d and Argo CD · MCP gateway mode · Cedar interop · Firecracker · red-team CI suite · formal policy verification.

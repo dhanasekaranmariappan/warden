@@ -1,0 +1,8 @@
+# Optional metrics profile: make metrics-up
+global:
+  scrape_interval: 15s
+scrape_configs:
+  - job_name: warden-core
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["warden-core:8000"]

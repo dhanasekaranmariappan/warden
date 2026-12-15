@@ -54,6 +54,9 @@ class Settings(BaseSettings):
     model_gateway_secret: str = "change-me-dev-model-gateway-secret"  # noqa: S105  (dev only)
 
     approval_ttl_minutes: int = 30
+
+    # Shown in the compliance report (make up sets it: runsc when gVisor is installed)
+    tool_runner_runtime: str = "runc"
     internal_email_domains: str = "warden.local"
 
     @property

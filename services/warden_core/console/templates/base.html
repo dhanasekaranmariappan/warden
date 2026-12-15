@@ -42,6 +42,7 @@
       <a href="/console/agents" class="{{ 'on' if page == 'agents.html' }}">Agents</a>
       <a href="/console/activity" class="{{ 'on' if page in ('activity.html', 'trace.html') }}">Activity</a>
       <a href="/console/audit" class="{{ 'on' if page == 'audit.html' }}">Audit</a>
+      <a href="/console/reports" class="{{ 'on' if page == 'reports.html' }}">Reports</a>
     </nav>
     <span class="who">{{ user.username }} · {{ user.roles | select('in', ['manager','governance_admin','auditor','analyst']) | join(', ') }} · <a href="/console/logout">Log out</a></span>
   </header>

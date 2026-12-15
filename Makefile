@@ -5,7 +5,7 @@ MODEL ?= local
 # gVisor if Docker has the runsc runtime, else the hardened runc config (ARCHITECTURE 3.4)
 RUNSC := $(shell docker info --format '{{json .Runtimes}}' 2>/dev/null | grep -q '"runsc"' && echo runsc)
 
-.PHONY: help check-uv install env up down logs ps test integration policy-test lint smoke migrate audit-demo audit-verify audit-test gateway-test gateway-demo approval-test approval-demo agent-test network-test demo e2e gvisor-check
+.PHONY: help check-uv install env up down logs ps test integration policy-test lint smoke migrate audit-demo audit-verify audit-test gateway-test gateway-demo approval-test approval-demo agent-test network-test demo e2e gvisor-check metrics-up report demo-gif
 
 help:            ## Show this help
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-14s %s\n", $$1, $$2}'
@@ -99,3 +99,16 @@ demo: check-uv env ## ARCHITECTURE 10 end to end (MODEL=local uses Ollama; MODEL
 
 e2e: check-uv env ## The demo as a test: scripted model, auto-approve, fails on any deviation
 	uv run --env-file .env python scripts/demo.py --model scripted --auto-approve
+
+metrics-up:      ## Optional: Prometheus + Grafana (about 0.5 GB more RAM)
+	$(COMPOSE) --profile metrics up -d prometheus grafana
+	@echo "Grafana http://localhost:3000 (dashboard: Warden overview) | Prometheus http://localhost:9090"
+
+report: check-uv env ## Compliance report for the last 30 days: reports/compliance-<date>.{md,pdf}
+	mkdir -p reports
+	uv run --env-file .env warden report --format md -o reports/compliance-$$(date +%F).md
+	uv run --env-file .env warden report --format pdf -o reports/compliance-$$(date +%F).pdf
+
+demo-gif:        ## Record docs/demo.gif of the demo (needs vhs: https://github.com/charmbracelet/vhs)
+	@command -v vhs >/dev/null || { echo "Install vhs first: https://github.com/charmbracelet/vhs#installation"; exit 1; }
+	vhs docs/demo.tape
