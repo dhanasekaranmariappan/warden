@@ -66,7 +66,7 @@ Run locally: `make up && make approval-test && make approval-demo` (approve as m
 - [x] Self-approval is rejected (the request stays pending for another manager), and parameters changed after the request are rejected, even when the database row and its hash column are both edited, because the approved hash is read from the signed audit log.
 - [x] An expired approval is denied and audited as `APPROVAL_EXPIRED`.
 - [x] No raw PII values appear in audit payloads, logs or span attributes (`test_no_raw_pii_in_audit_logs_or_spans`).
-- [x] Manual check: marko approves in the Console and the email shows up in Mailpit (`make approval-demo`). Automated equivalent passes: `test_manager_approves_in_the_console_and_the_mail_goes_out`.
+- [ ] Manual check: marko approves in the Console and the email shows up in Mailpit (`make approval-demo`). Automated equivalent passes: `test_manager_approves_in_the_console_and_the_mail_goes_out`.
 - PII detection is pattern-based for now; see `docs/decisions/0001-pii-detection.md`.
 
 ## M4: Agents, model gateway and kill switch (day 14–18) ✅ Done
