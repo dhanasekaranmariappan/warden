@@ -12,6 +12,10 @@ Warden is an open, vendor-neutral control layer for AI agents. It gives every ag
 
 > Status: **MVP feature-complete (M0–M5).** LangGraph agents, LiteLLM model gateway, kill switch, delegation chains, approvals, guardrails, console, compliance reports and metrics, on a tamper-evident audit log. Implementation follows `docs/BUILD_PLAN.md`.
 
+![The ARCHITECTURE §10 demo, recorded from CI's full-stack job](docs/demo.gif)
+
+*The demo as CI runs it on every push (`make e2e`), with real containers on a clean runner.*
+
 ## Quick start (about 10 minutes on a fresh Ubuntu machine)
 You need Docker Engine with Compose v2 (the apt package, not the Snap), `make`, and
 [uv](https://docs.astral.sh/uv/): `curl -LsSf https://astral.sh/uv/install.sh | sh`.

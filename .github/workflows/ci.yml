@@ -13,9 +13,9 @@ jobs:
     name: Policy tests (OPA)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: open-policy-agent/setup-opa@v2
+      - uses: open-policy-agent/setup-opa@v2.4.0
         with:
           version: 1.0.0
 
@@ -25,7 +25,7 @@ jobs:
       - name: Rego unit tests
         run: opa test policies/warden -v
 
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@v7
 
       - name: Start OPA server with the policies
         run: |
@@ -42,8 +42,8 @@ jobs:
     name: Lint + unit tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
       - run: uv sync
       - run: uv run ruff check .
       - run: uv run ruff format --check .
@@ -64,9 +64,9 @@ jobs:
       OPENBAO_DEV_ROOT_TOKEN: ci-root
       OPA_URL: http://127.0.0.1:8181
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
-      - uses: open-policy-agent/setup-opa@v2
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+      - uses: open-policy-agent/setup-opa@v2.4.0
         with:
           version: 1.0.0
 
@@ -100,7 +100,7 @@ jobs:
     name: Validate Docker Compose
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: cp .env.example .env
       - run: docker compose --env-file .env -f deploy/docker-compose.yml config --quiet
       - name: Build the warden-app image
@@ -120,8 +120,8 @@ jobs:
     steps:
       - name: Start the clock (fresh-machine quick start)
         run: echo "STARTED=$(date +%s)" >> "$GITHUB_ENV"
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
       - run: cp .env.example .env && make install
 
       - name: make up
@@ -161,7 +161,7 @@ jobs:
             echo "- clone to demo, report and audit verify done: $((total / 60)) min $((total % 60)) s"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: compliance-report
