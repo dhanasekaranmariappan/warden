@@ -92,6 +92,10 @@ agent-test: check-uv env ## M4 acceptance tests: agents, kill switch, delegation
 	  tests/integration/test_killswitch.py tests/integration/test_delegation.py tests/integration/test_model_calls.py
 
 network-test:    ## M4: from inside agent-runtime, Postgres/OPA/OpenBao/tool-runner must be unreachable
+	@# model-gateway (LiteLLM) needs a few seconds after `make up`; a refused connection
+	@# then would look like a broken network rule. Wait up to 90 s for it to be ready.
+	@for i in $$(seq 1 90); do curl -sf http://localhost:4000/health/readiness >/dev/null && exit 0; sleep 1; done; \
+	  echo "model-gateway not ready after 90 s"; exit 1
 	$(COMPOSE) exec -T agent-runtime python -m agent_runtime.netcheck
 
 demo: check-uv env ## ARCHITECTURE 10 end to end (MODEL=local uses Ollama; MODEL=scripted needs no GPU)

@@ -134,6 +134,7 @@ jobs:
           wait_for http://localhost:8080/realms/warden/.well-known/openid-configuration
           wait_for http://localhost:8000/healthz
           wait_for http://localhost:8100/healthz
+          wait_for http://localhost:4000/health/readiness   # model-gateway (LiteLLM) starts last
           echo "STACK_UP=$(date +%s)" >> "$GITHUB_ENV"
 
       - run: make smoke
