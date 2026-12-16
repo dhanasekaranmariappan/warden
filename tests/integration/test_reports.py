@@ -92,6 +92,25 @@ def test_pdf_and_html(db: PgDatabase) -> None:
     assert "<table>" in page.text and "Art. 14" in page.text
 
 
+def test_decisions_audited_before_m5_without_a_source_do_not_break_the_report(
+    db: PgDatabase,
+) -> None:
+    """An upgraded install has POLICY_DECISION rows from M2-M4 with no "source" (and no
+    policy_version). The append-only log cannot be fixed up, so the report must cope."""
+    client = demo_period(db)
+    audit = client.app.state.deps.audit  # type: ignore[attr-defined]
+    audit.append(
+        "POLICY_DECISION",
+        {"action_id": "pre-m5", "effect": "allow", "reasons": []},
+        agent_id="finance-assistant",
+        actor_sub="u-anita",
+    )
+    r = get_report(client)
+    assert r.status_code == 200, r.text
+    assert "| not recorded (before M5) | 1 |" in r.text
+    assert "**Audit chain:** **OK**" in r.text
+
+
 def test_values_cannot_inject_markup_into_the_report(db: PgDatabase) -> None:
     client, _ = make(db)
     r = client.post(

@@ -144,7 +144,10 @@ def build_report(
             )
 
         for x in rows(
-            """SELECT payload->>'effect' AS effect, payload->>'source' AS source, count(*) AS n
+            # Decisions audited before M5 carry no "source"; count them rather than crash.
+            """SELECT payload->>'effect' AS effect,
+                      COALESCE(payload->>'source', 'not recorded (before M5)') AS source,
+                      count(*) AS n
                FROM audit_log WHERE event_type = 'POLICY_DECISION' AND ts >= %s AND ts < %s
                GROUP BY 1, 2"""
         ):
