@@ -99,8 +99,8 @@ Run locally: `make up && make e2e && make report` (then open `reports/compliance
 
 **Acceptance**
 - [x] The report generates for the demo period and shows chain verification as `OK` (`test_report_for_the_demo_period_shows_the_chain_as_ok`). A tampered log makes it say `BROKEN`, and a signer outage makes it say `UNAVAILABLE`. On the real stack, CI's full-stack job runs `make report` after the demo and fails unless the report says OK.
-- [ ] CI is green on a clean clone. The `e2e` job does exactly this on every push. **Check the first run after you push M5.**
-- [ ] A fresh-machine quick start works in under 15 minutes (excluding model download). The `e2e` job writes "clone to stack up" and "clone to demo done" times to its summary. **Check the numbers there.** Your own laptop will be slower the first time (image downloads).
+- [x] CI is green on a clean clone. The `e2e` job does exactly this on every push (first green run: 2026-12-16, after waiting for model-gateway before the network test).
+- [x] A fresh-machine quick start works in under 15 minutes (excluding model download): on the CI runner, clone to stack up took 1 min 35 s and clone to demo, report and audit verify done 1 min 47 s. The `e2e` job writes "clone to stack up" and "clone to demo done" times to its summary. **Check the numbers there.** Your own laptop will be slower the first time (image downloads).
 - The demo GIF needs a terminal recorder on your machine: `make demo-gif` (vhs). Add it to the README afterwards.
 
 ## After the MVP (backlog, see ARCHITECTURE §13)
